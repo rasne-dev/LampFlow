@@ -5,7 +5,7 @@ Open-source, zero-dependency Windows RGB controller built directly on the **USB 
 Designed to work cleanly with Windows Dynamic Lighting compatible motherboards and controllers — including **BIOSTAR B850 / AM5 (`BIOSTAR MSFT 6K7732`)** — without needing OpenRGB, SignalRGB, or vendor bloatware.
 
 ## Features
-- **Direct HID LampArray control:** Talks straight to `hid.dll` / `setupapi.dll` (zero external dependencies, no admin rights required).
+- **Direct HID LampArray control:** Talks straight to `hid.dll` / `setupapi.dll` (zero external runtime dependencies, no admin rights required).
 - **Power & Display Automation:**
   - **Display Off (`GUID_CONSOLE_DISPLAY_STATE`):** Turn LEDs off, dim to 10%, switch to a custom night color, or keep as-is — and automatically restore when the screen wakes.
   - **System Sleep (`PBT_APMSUSPEND`):** Turn off LEDs before sleep and reconnect cleanly on resume.
@@ -14,7 +14,23 @@ Designed to work cleanly with Windows Dynamic Lighting compatible motherboards a
 - **Smooth Built-in Effects:** Rainbow Wave, Aurora, Dual-Color Wave, Fire, Breathing, Spectrum Cycle, Static Color, **Live Screen Ambilight**, and Off.
 - **System Tray & Autostart:** Minimizes silently to the Windows notification area and can launch automatically at Windows login.
 
-## Running
+## Supported Hardware
+LampFlow works with any device implementing the standard **USB HID LampArray** protocol (`UsagePage 0x0059`, `Usage 0x0001` — i.e., **Windows 11 Dynamic Lighting** compatible controllers).
+
+### Verified (Hardware-Tested)
+- **BIOSTAR B850MT2-E DJ** (`ENE / BIOSTAR MSFT 6K7732`, `VID_04FB:PID_A072`, 220 LEDs)
+
+### Expected Compatible (Same Protocol — Community Testing Welcome)
+- **BIOSTAR AMD 800 Series (AM5):** B850 / X870 motherboards with Windows Dynamic Lighting (`BIOSTAR MSFT` LampArray controller)
+- **BIOSTAR Intel 800 Series (LGA 1851):** B860 / Z890 motherboards with Windows Dynamic Lighting (`BIOSTAR MSFT` LampArray controller)
+- **Other Brands & Peripherals:** Any motherboard, ARGB controller, keyboard, or mouse that appears under **Windows Settings → Personalization → Dynamic Lighting**
+
+> Older BIOSTAR boards (e.g., B550/B650/B660 without a HID LampArray controller) are not supported unless they expose a standard HID `UsagePage 0x59` device. If you test LampFlow on another model, feel free to open an issue or PR to add it to the verified list.
+
+## Download (Ready-to-Run `.exe`)
+Download the latest standalone **`LampFlow.exe`** from the [Releases](https://github.com/rasne-dev/LampFlow/releases) page — no Python installation required.
+
+## Running from Source
 Requires **Python 3.10+** on Windows (uses only Python's standard library):
 
 ```powershell
@@ -24,6 +40,13 @@ Or with console output for debugging:
 ```powershell
 python main.py
 ```
+
+## Building `LampFlow.exe`
+```powershell
+pip install pyinstaller
+.\release.bat
+```
+The standalone executable is generated at `dist\LampFlow.exe`. Use `.\release.bat --dry-run` to validate without building.
 
 > **Note for Windows 11:** If Windows Dynamic Lighting overrides LampFlow's colors, disable **Settings → Personalization → Dynamic Lighting → Use Dynamic Lighting on my devices**.
 

@@ -1,0 +1,33 @@
+# AGENTS.md — LampFlow
+
+## Architecture & Stack
+- **Language & Runtime:** Python 3.12+ (Windows only, zero third-party runtime dependencies; uses Win32 `ctypes` + `tkinter`).
+- **Packaging:** PyInstaller (`--onefile --windowed`) produces standalone `dist\LampFlow.exe`.
+- **Hardware Protocol:** Direct USB HID LampArray (`UsagePage 0x0059`, `Usage 0x0001`) via `setupapi.dll` + `hid.dll`.
+  - Report ID 1: `LampArrayAttributesReport` (lamp count, min update interval)
+  - Report ID 4: `LampMultiUpdateReport` (batches of 8 per-LED RGBI updates)
+  - Report ID 5: `LampRangeUpdateReport` (single-packet uniform color fill)
+  - Report ID 6: `LampArrayControlReport` (autonomous mode toggle)
+
+## Module Layout
+- `main.py` — Entry point with single-instance Windows mutex (`Global\LampFlow_SingleInstance_Mutex`).
+- `LampFlow.pyw` — Consoleless launcher for running from source.
+- `lampflow/__init__.py` — Single source of truth for `__version__`.
+- `lampflow/hid_lamparray.py` — HID LampArray device discovery & feature report I/O.
+- `lampflow/effects.py` — Uniform & per-LED effect renderers + Win32 GDI Ambilight sampler.
+- `lampflow/power_monitor.py` — Hidden Win32 window listening to `GUID_CONSOLE_DISPLAY_STATE`, `PBT_APMSUSPEND`/`RESUME`, and `WM_WTSSESSION_CHANGE`.
+- `lampflow/engine.py` — Background render loop, device reconnect, power rule resolution.
+- `lampflow/config.py` — `%APPDATA%\LampFlow\config.json` persistence & `HKCU\...\Run` autostart (supports both source and frozen `.exe`).
+- `lampflow/tray.py` — Win32 `Shell_NotifyIconW` tray icon & context menu.
+- `lampflow/ui.py` — Dark-mode `tkinter` UI with native Windows 11 dark titlebar (`dwmapi`).
+- `release.bat` — Persistent release build script (supports `--dry-run`, version sync, PyInstaller build, artifact check).
+
+## Conventions
+- Keep runtime dependencies at zero (stdlib + Win32 ctypes only).
+- `dist/` and `build/` remain gitignored; release binaries (`LampFlow.exe`) are distributed via GitHub Releases, not committed into Git history.
+- Version string lives only in `lampflow/__init__.py` (`__version__ = "X.Y.Z"`).
+
+## Validation Commands
+- Syntax check: `python -m compileall -q .`
+- Dry-run release build: `release.bat --dry-run`
+- Full EXE build: `release.bat`

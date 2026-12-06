@@ -54,6 +54,8 @@ def save_config(cfg: AppConfig) -> None:
 
 
 def get_launch_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --minimized'
     root_dir = Path(__file__).resolve().parent.parent
     pyw_script = root_dir / "LampFlow.pyw"
     python_exe = Path(sys.executable)
