@@ -1,0 +1,253 @@
+"""Core LampFlow controller engine linking HID devices, effects, and power events."""
+
+import threading
+import time
+from typing import Callable, List, Optional, Tuple
+
+from .config import AppConfig, load_config, save_config
+from .effects import EffectRenderer, RGB, hex_to_rgb, scale_rgb
+from .hid_lamparray import HidLampArrayDevice, LampArrayInfo, discover_lamparray_devices
+from .power_monitor import PowerMonitor
+
+
+class LampFlowEngine:
+    def __init__(self, on_status: Optional[Callable[[str], None]] = None,
+                 on_preview: Optional[Callable[[List[RGB]], None]] = None):
+        self.config: AppConfig = load_config()
+        self._on_status = on_status
+        self._on_preview = on_preview
+
+        self._devices: List[HidLampArrayDevice] = []
+        self._renderer = EffectRenderer()
+        self._power_monitor = PowerMonitor(self._on_power_event)
+
+        self._lock = threading.Lock()
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+
+        # Power override states
+        self._display_off = False
+        self._sleeping = False
+        self._locked = False
+        self._last_reconnect = 0.0
+        self._last_uniform_sent: Optional[RGB] = None
+        self._dirty = True
+
+    @property
+    def devices(self) -> List[LampArrayInfo]:
+        with self._lock:
+            return [d.info for d in self._devices]
+
+    @property
+    def power_state_label(self) -> str:
+        if self._sleeping:
+            return "Uyku Modu"
+        if self._display_off:
+            return "Ekran Kapalı"
+        if self._locked:
+            return "Kilit Ekranı"
+        return "Aktif"
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self.rescan_devices()
+        self._power_monitor.start()
+        self._thread = threading.Thread(target=self._loop, name="LampFlow-Engine", daemon=True)
+        self._thread.start()
+
+    def stop(self, turn_off: bool = False) -> None:
+        self._running = False
+        self._power_monitor.stop()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        with self._lock:
+            for dev in self._devices:
+                if turn_off and dev.is_open:
+                    dev.set_all_color(0, 0, 0, 255)
+                dev.close(restore_autonomous=False)
+            self._devices.clear()
+
+    def rescan_devices(self) -> List[LampArrayInfo]:
+        infos = discover_lamparray_devices()
+        with self._lock:
+            for dev in self._devices:
+                dev.close(restore_autonomous=False)
+            self._devices = []
+            for info in infos:
+                dev = HidLampArrayDevice(info)
+                if dev.open():
+                    self._devices.append(dev)
+            self._dirty = True
+            self._last_uniform_sent = None
+        self._notify_status()
+        return [d.info for d in self._devices]
+
+    def update_config(self, **kwargs) -> None:
+        with self._lock:
+            for k, v in kwargs.items():
+                if hasattr(self.config, k):
+                    setattr(self.config, k, v)
+            self._dirty = True
+            self._last_uniform_sent = None
+            save_config(self.config)
+        self._notify_status()
+
+    def toggle_master(self) -> bool:
+        with self._lock:
+            self.config.master_on = not self.config.master_on
+            self._dirty = True
+            self._last_uniform_sent = None
+            save_config(self.config)
+            val = self.config.master_on
+        self._notify_status()
+        return val
+
+    def simulate_display_off(self, seconds: float = 3.0) -> None:
+        """Let user test the display-off rule for a few seconds without waiting."""
+        def _worker():
+            self._on_power_event("display_off")
+            time.sleep(seconds)
+            self._on_power_event("display_on")
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_power_event(self, event: str) -> None:
+        with self._lock:
+            if event == "display_off":
+                self._display_off = True
+            elif event == "display_on":
+                self._display_off = False
+            elif event == "sleep":
+                self._sleeping = True
+                if self.config.on_sleep == "off":
+                    for dev in self._devices:
+                        if dev.is_open:
+                            dev.set_all_color(0, 0, 0, 255)
+            elif event == "resume":
+                self._sleeping = False
+                self._display_off = False
+                self._last_reconnect = 0.0  # force quick reconnect after wake
+            elif event == "lock":
+                self._locked = True
+            elif event == "unlock":
+                self._locked = False
+            self._dirty = True
+            self._last_uniform_sent = None
+        self._notify_status()
+
+    def _notify_status(self) -> None:
+        if not self._on_status:
+            return
+        try:
+            self._on_status(self.get_status_summary())
+        except Exception:
+            pass
+
+    def get_status_summary(self) -> str:
+        with self._lock:
+            if not self._devices:
+                return "LampArray cihaz bulunamadı"
+            d = self._devices[0].info
+            extra = f" (+{len(self._devices)-1})" if len(self._devices) > 1 else ""
+            state = self.power_state_label
+            return f"{d.product}{extra} • {d.lamp_count} LED • {state}"
+
+    def _resolve_override(self) -> Tuple[Optional[str], float, Optional[RGB]]:
+        """Return (mode_override, brightness_multiplier, fixed_color)."""
+        cfg = self.config
+        if not cfg.master_on:
+            return ("off", 0.0, (0, 0, 0))
+        if self._sleeping and cfg.on_sleep == "off":
+            return ("off", 0.0, (0, 0, 0))
+        if self._display_off:
+            if cfg.on_display_off == "off":
+                return ("off", 0.0, (0, 0, 0))
+            if cfg.on_display_off == "dim":
+                return (None, max(0.02, cfg.on_display_off_dim / 100.0), None)
+            if cfg.on_display_off == "color":
+                return ("color", 1.0, hex_to_rgb(cfg.on_display_off_color))
+        if self._locked:
+            if cfg.on_lock == "off":
+                return ("off", 0.0, (0, 0, 0))
+            if cfg.on_lock == "dim":
+                return (None, 0.15, None)
+        return (None, 1.0, None)
+
+    def _loop(self) -> None:
+        t0 = time.perf_counter()
+        last_preview_t = 0.0
+
+        while self._running:
+            now = time.perf_counter()
+            t = now - t0
+
+            with self._lock:
+                cfg = self.config
+                fps = max(5, min(40, cfg.fps))
+                override_mode, dim_mult, fixed_col = self._resolve_override()
+                devices = list(self._devices)
+                need_rescan = (not devices) or any(not d.is_open for d in devices)
+                dirty = self._dirty
+                self._dirty = False
+
+            if need_rescan and (now - self._last_reconnect) > 3.0:
+                self._last_reconnect = now
+                self.rescan_devices()
+                with self._lock:
+                    devices = list(self._devices)
+
+            brightness = (cfg.brightness / 100.0) * dim_mult
+            primary = hex_to_rgb(cfg.primary_color)
+            secondary = hex_to_rgb(cfg.secondary_color)
+            preview_colors: List[RGB] = []
+
+            if override_mode == "off":
+                col = (0, 0, 0)
+                if dirty or self._last_uniform_sent != col:
+                    for dev in devices:
+                        dev.set_all_color(0, 0, 0, 255)
+                    self._last_uniform_sent = col
+                preview_colors = [col] * 24
+                time.sleep(0.15)
+            elif override_mode == "color" and fixed_col is not None:
+                col = scale_rgb(fixed_col, cfg.brightness / 100.0)
+                if dirty or self._last_uniform_sent != col:
+                    for dev in devices:
+                        dev.set_all_color(col[0], col[1], col[2], 255)
+                    self._last_uniform_sent = col
+                preview_colors = [col] * 24
+                time.sleep(0.15)
+            elif self._renderer.is_per_led(cfg.effect):
+                self._last_uniform_sent = None
+                max_leds = max((d.info.lamp_count for d in devices), default=24)
+                colors = self._renderer.render_per_led(
+                    cfg.effect, max_leds, t, primary, secondary, brightness, cfg.speed
+                )
+                for dev in devices:
+                    dev.set_led_colors(colors[: dev.info.lamp_count], 255)
+                preview_colors = colors[:24]
+                elapsed = time.perf_counter() - now
+                time.sleep(max(0.01, (1.0 / fps) - elapsed))
+            else:
+                col = self._renderer.render_uniform(
+                    cfg.effect, t, primary, secondary, brightness, cfg.speed
+                )
+                is_static = cfg.effect in ("static", "off")
+                if not is_static or dirty or self._last_uniform_sent != col:
+                    for dev in devices:
+                        dev.set_all_color(col[0], col[1], col[2], 255)
+                    self._last_uniform_sent = col
+                preview_colors = [col] * 24
+                if is_static:
+                    time.sleep(0.12)
+                else:
+                    elapsed = time.perf_counter() - now
+                    time.sleep(max(0.02, (1.0 / fps) - elapsed))
+
+            if self._on_preview and preview_colors and (now - last_preview_t) >= 0.06:
+                last_preview_t = now
+                try:
+                    self._on_preview(preview_colors)
+                except Exception:
+                    pass
