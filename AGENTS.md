@@ -10,12 +10,14 @@
   - Report ID 6: `LampArrayControlReport` (autonomous mode toggle)
 
 ## Module Layout
-- `main.py` — Entry point with single-instance Windows mutex (`Global\LampFlow_SingleInstance_Mutex`).
+- `main.py` — Entry point with per-session Windows mutex (`Local\LampFlow_SingleInstance_Mutex`).
 - `LampFlow.pyw` — Consoleless launcher for running from source.
 - `lampflow/__init__.py` — Single source of truth for `__version__`.
 - `lampflow/hid_lamparray.py` — HID LampArray device discovery & feature report I/O.
 - `lampflow/effects.py` — Uniform & per-LED effect renderers + Win32 GDI Ambilight sampler.
-- `lampflow/power_monitor.py` — Hidden Win32 window listening to `GUID_CONSOLE_DISPLAY_STATE`, `PBT_APMSUSPEND`/`RESUME`, and `WM_WTSSESSION_CHANGE`.
+- `lampflow/color_picker.py` — Dark-mode 2D HSV + Hue + RGB + HEX custom color picker dialog.
+- `lampflow/i18n.py` — Bilingual TR/EN localization strings and Windows locale detection.
+- `lampflow/power_monitor.py` — Hidden Win32 window listening to `GUID_CONSOLE_DISPLAY_STATE`, `PBT_APMSUSPEND`/`RESUME`, and `WM_WTSSESSION_CHANGE` (lock/unlock + fast user switching).
 - `lampflow/engine.py` — Background render loop, device reconnect, power rule resolution.
 - `lampflow/config.py` — `%APPDATA%\LampFlow\config.json` persistence & `HKCU\...\Run` autostart (supports both source and frozen `.exe`).
 - `lampflow/tray.py` — Win32 `Shell_NotifyIconW` tray icon & context menu.

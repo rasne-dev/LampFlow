@@ -9,8 +9,8 @@ ERROR_ALREADY_EXISTS = 183
 
 
 def main() -> None:
-    # Single-instance mutex so two LampFlow processes don't fight over HID
-    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\LampFlow_SingleInstance_Mutex")
+    # Per-session mutex so each Windows user can run their own LampFlow instance
+    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\LampFlow_SingleInstance_Mutex")
     if ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
         return
 

@@ -1,3 +1,5 @@
+🇬🇧 **English** | [🇹🇷 Türkçe](README.tr.md)
+
 # LampFlow
 
 Open-source, zero-dependency Windows RGB controller built directly on the **USB HID LampArray (Usage Page `0x59`)** standard.
@@ -6,12 +8,15 @@ Designed to work cleanly with Windows Dynamic Lighting compatible motherboards a
 
 ## Features
 - **Direct HID LampArray control:** Talks straight to `hid.dll` / `setupapi.dll` (zero external runtime dependencies, no admin rights required).
+- **Multi-Device Selection:** Lists all detected HID LampArray devices (motherboards, controllers, keyboards, mice) with per-device enable/disable checkboxes so you can control one or multiple devices in sync.
 - **Power & Display Automation:**
   - **Display Off (`GUID_CONSOLE_DISPLAY_STATE`):** Turn LEDs off, dim to 10%, switch to a custom night color, or keep as-is — and automatically restore when the screen wakes.
   - **System Sleep (`PBT_APMSUSPEND`):** Turn off LEDs before sleep and reconnect cleanly on resume.
   - **Lock Screen (`Win+L`):** Optional turn-off or dim while locked.
   - **3-second Test Button:** Test your display-off rule immediately.
-- **Smooth Built-in Effects:** Rainbow Wave, Aurora, Dual-Color Wave, Fire, Breathing, Spectrum Cycle, Static Color, **Live Screen Ambilight**, and Off.
+- **Smooth 50 FPS Effects & Custom Color Picker:** Rainbow Wave, Aurora, Dual-Color Wave, Fire, Breathing (with perceptual gamma curve), Spectrum Cycle, Static Color, **Live Screen Ambilight**, and Off — with an interactive 2D HSV/RGB/HEX color picker in addition to quick presets.
+- **Per-Windows-User Profiles & Fast User Switching:** Settings (`%APPDATA%\LampFlow\config.json`) and autostart are isolated per Windows user; switching users automatically hands off HID control so each user gets their own lighting profile.
+- **Bilingual UI (EN / TR):** Auto-detects Windows language with an instant `TR / EN` toggle in the header.
 - **System Tray & Autostart:** Minimizes silently to the Windows notification area and can launch automatically at Windows login.
 
 ## Supported Hardware

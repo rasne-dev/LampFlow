@@ -18,6 +18,8 @@ PBT_APMRESUMESUSPEND = 0x0007
 PBT_APMRESUMEAUTOMATIC = 0x0012
 PBT_POWERSETTINGCHANGE = 0x8013
 
+WTS_CONSOLE_CONNECT = 0x1
+WTS_CONSOLE_DISCONNECT = 0x2
 WTS_SESSION_LOCK = 0x7
 WTS_SESSION_UNLOCK = 0x8
 NOTIFY_FOR_THIS_SESSION = 0
@@ -147,7 +149,11 @@ class PowerMonitor:
                 self._emit("resume")
                 return 1
         elif msg == WM_WTSSESSION_CHANGE:
-            if wparam == WTS_SESSION_LOCK:
+            if wparam == WTS_CONSOLE_DISCONNECT:
+                self._emit("session_disconnect")
+            elif wparam == WTS_CONSOLE_CONNECT:
+                self._emit("session_connect")
+            elif wparam == WTS_SESSION_LOCK:
                 self._emit("lock")
             elif wparam == WTS_SESSION_UNLOCK:
                 self._emit("unlock")

@@ -37,21 +37,31 @@ def rgb_to_hex(rgb: RGB) -> str:
 
 def scale_rgb(rgb: RGB, factor: float) -> RGB:
     f = max(0.0, min(1.0, factor))
-    return (int(rgb[0] * f), int(rgb[1] * f), int(rgb[2] * f))
+    return (
+        int(round(rgb[0] * f)),
+        int(round(rgb[1] * f)),
+        int(round(rgb[2] * f)),
+    )
+
+
+def perceptual_scale(x: float) -> float:
+    """Gamma-like perceptual curve so LED fades look smooth to the human eye."""
+    x = max(0.0, min(1.0, x))
+    return x * x * (3.0 - 2.0 * x)
 
 
 def lerp_rgb(a: RGB, b: RGB, t: float) -> RGB:
     t = max(0.0, min(1.0, t))
     return (
-        int(a[0] + (b[0] - a[0]) * t),
-        int(a[1] + (b[1] - a[1]) * t),
-        int(a[2] + (b[2] - a[2]) * t),
+        int(round(a[0] + (b[0] - a[0]) * t)),
+        int(round(a[1] + (b[1] - a[1]) * t)),
+        int(round(a[2] + (b[2] - a[2]) * t)),
     )
 
 
 def hsv_to_rgb255(h: float, s: float, v: float) -> RGB:
     r, g, b = colorsys.hsv_to_rgb(h % 1.0, max(0.0, min(1.0, s)), max(0.0, min(1.0, v)))
-    return (int(r * 255), int(g * 255), int(b * 255))
+    return (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
 
 
 # --- Zero-dependency Win32 GDI Ambilight Sampler ---
@@ -139,7 +149,7 @@ class ScreenColorSampler:
             tr, tg, tb = colorsys.hsv_to_rgb(h, s, v)
             tr, tg, tb = tr * 255.0, tg * 255.0, tb * 255.0
 
-            alpha = 0.25
+            alpha = 0.14
             sr, sg, sb = self._smooth
             self._smooth = (
                 sr + (tr - sr) * alpha,
@@ -161,17 +171,18 @@ class EffectRenderer:
     def render_uniform(
         self, effect: str, t: float, primary: RGB, secondary: RGB, brightness: float, speed: float
     ) -> RGB:
-        spd = 0.15 + (speed / 100.0) * 1.85
+        spd = 0.15 + (speed / 100.0) * 1.65
         if effect == "off":
             return (0, 0, 0)
         if effect == "static":
             return scale_rgb(primary, brightness)
         if effect == "breathing":
-            # Smooth cosine wave 0.08..1.0
-            wave = 0.08 + 0.92 * (0.5 - 0.5 * math.cos(t * spd * 2.2))
+            # Perceptually smooth breathing curve (gamma-shaped sine^2)
+            raw = 0.5 - 0.5 * math.cos(t * spd * 1.55)
+            wave = 0.04 + 0.96 * (raw ** 1.8)
             return scale_rgb(primary, brightness * wave)
         if effect == "spectrum":
-            hue = (t * spd * 0.12) % 1.0
+            hue = (t * spd * 0.08) % 1.0
             return hsv_to_rgb255(hue, 1.0, brightness)
         if effect == "ambilight":
             return scale_rgb(self._ambilight.sample(), brightness)
@@ -180,13 +191,13 @@ class EffectRenderer:
     def render_per_led(
         self, effect: str, count: int, t: float, primary: RGB, secondary: RGB, brightness: float, speed: float
     ) -> List[RGB]:
-        spd = 0.15 + (speed / 100.0) * 1.85
+        spd = 0.15 + (speed / 100.0) * 1.65
         out: List[RGB] = []
         # Repeat pattern cleanly across fan strips (~24 LEDs per spatial cycle)
         cycle = 24.0
 
         if effect == "rainbow_wave":
-            phase = t * spd * 0.35
+            phase = t * spd * 0.28
             for i in range(count):
                 hue = ((i / cycle) - phase) % 1.0
                 out.append(hsv_to_rgb255(hue, 1.0, brightness))
@@ -197,29 +208,29 @@ class EffectRenderer:
             c2 = (0, 170, 255)   # arctic blue
             c3 = (155, 45, 255)  # violet
             for i in range(count):
-                w1 = 0.5 + 0.5 * math.sin(i * 0.25 - t * spd * 1.4)
-                w2 = 0.5 + 0.5 * math.sin(i * 0.13 + t * spd * 0.8 + 1.5)
+                w1 = perceptual_scale(0.5 + 0.5 * math.sin(i * 0.22 - t * spd * 1.05))
+                w2 = perceptual_scale(0.5 + 0.5 * math.sin(i * 0.12 + t * spd * 0.65 + 1.5))
                 col = lerp_rgb(lerp_rgb(c1, c2, w1), c3, w2 * 0.65)
                 out.append(scale_rgb(col, brightness))
             return out
 
         if effect == "dual_wave":
             for i in range(count):
-                w = 0.5 + 0.5 * math.sin((i / cycle) * math.tau - t * spd * 2.2)
+                w = perceptual_scale(0.5 + 0.5 * math.sin((i / cycle) * math.tau - t * spd * 1.75))
                 out.append(scale_rgb(lerp_rgb(primary, secondary, w), brightness))
             return out
 
         if effect == "fire":
             for i in range(count):
                 flicker = (
-                    0.55
-                    + 0.25 * math.sin(i * 0.9 + t * spd * 7.5)
-                    + 0.20 * math.sin(i * 1.7 - t * spd * 11.3)
+                    0.58
+                    + 0.24 * math.sin(i * 0.65 + t * spd * 3.2)
+                    + 0.18 * math.sin(i * 1.15 - t * spd * 5.1)
                 )
-                flicker = max(0.15, min(1.0, flicker))
-                r = int(255 * flicker * brightness)
-                g = int((95 * (flicker ** 1.7)) * brightness)
-                b = int((12 * (flicker ** 3.0)) * brightness)
+                flicker = max(0.18, min(1.0, flicker))
+                r = int(round(255 * flicker * brightness))
+                g = int(round((95 * (flicker ** 1.7)) * brightness))
+                b = int(round((12 * (flicker ** 3.0)) * brightness))
                 out.append((r, g, b))
             return out
 

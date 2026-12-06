@@ -5,6 +5,8 @@ from ctypes import wintypes
 import threading
 from typing import Callable, Optional
 
+from .i18n import tr
+
 user32 = ctypes.windll.user32
 shell32 = ctypes.windll.shell32
 kernel32 = ctypes.windll.kernel32
@@ -175,11 +177,13 @@ class TrayIcon:
         on_toggle: Callable[[], None],
         on_exit: Callable[[], None],
         is_on_fn: Callable[[], bool],
+        lang_fn: Callable[[], str] = lambda: "tr",
     ):
         self._on_open = on_open
         self._on_toggle = on_toggle
         self._on_exit = on_exit
         self._is_on_fn = is_on_fn
+        self._lang_fn = lang_fn
         self._hwnd: Optional[int] = None
         self._hicon: Optional[int] = None
         self._wndproc_ref: Optional[WNDPROC] = None
@@ -199,12 +203,13 @@ class TrayIcon:
             user32.PostMessageW(self._hwnd, WM_DESTROY, 0, 0)
 
     def _show_menu(self, hwnd: int) -> None:
+        lang = self._lang_fn()
         menu = user32.CreatePopupMenu()
-        toggle_label = "Işıkları Kapat" if self._is_on_fn() else "Işıkları Aç"
-        user32.AppendMenuW(menu, MF_STRING, ID_OPEN, "LampFlow'u Aç")
+        toggle_label = tr(lang, "tray_turn_off") if self._is_on_fn() else tr(lang, "tray_turn_on")
+        user32.AppendMenuW(menu, MF_STRING, ID_OPEN, tr(lang, "tray_open"))
         user32.AppendMenuW(menu, MF_STRING, ID_TOGGLE, toggle_label)
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        user32.AppendMenuW(menu, MF_STRING, ID_EXIT, "Çıkış")
+        user32.AppendMenuW(menu, MF_STRING, ID_EXIT, tr(lang, "tray_exit"))
 
         pt = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(pt))

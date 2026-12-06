@@ -2,8 +2,11 @@ import json
 import os
 import sys
 import winreg
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
+from typing import List
+
+from .i18n import detect_default_lang
 
 APP_NAME = "LampFlow"
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
@@ -19,7 +22,7 @@ class AppConfig:
     secondary_color: str = "#9B30FF"
     brightness: int = 80
     speed: int = 45
-    fps: int = 25
+    fps: int = 50
 
     # Power / Display rules
     on_display_off: str = "off"        # "off" | "dim" | "color" | "keep"
@@ -29,9 +32,13 @@ class AppConfig:
     on_lock: str = "keep"              # "keep" | "off" | "dim"
 
     # App behavior
+    language: str = field(default_factory=detect_default_lang)  # "tr" | "en"
     minimize_to_tray: bool = True
     start_minimized: bool = False
     autostart: bool = False
+
+    # Per-device selection (keys of disabled LampArray devices)
+    disabled_devices: List[str] = field(default_factory=list)
 
 
 def load_config() -> AppConfig:

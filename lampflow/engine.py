@@ -1,13 +1,21 @@
 """Core LampFlow controller engine linking HID devices, effects, and power events."""
 
+import ctypes
 import threading
 import time
 from typing import Callable, List, Optional, Tuple
 
+_winmm = ctypes.windll.winmm
+
 from .config import AppConfig, load_config, save_config
 from .effects import EffectRenderer, RGB, hex_to_rgb, scale_rgb
 from .hid_lamparray import HidLampArrayDevice, LampArrayInfo, discover_lamparray_devices
+from .i18n import tr
 from .power_monitor import PowerMonitor
+
+
+def device_key(info: LampArrayInfo) -> str:
+    return f"{info.vendor_id:04X}:{info.product_id:04X}:{info.product}"
 
 
 class LampFlowEngine:
@@ -29,6 +37,7 @@ class LampFlowEngine:
         self._display_off = False
         self._sleeping = False
         self._locked = False
+        self._session_inactive = False
         self._last_reconnect = 0.0
         self._last_uniform_sent: Optional[RGB] = None
         self._dirty = True
@@ -38,15 +47,43 @@ class LampFlowEngine:
         with self._lock:
             return [d.info for d in self._devices]
 
+    def is_device_enabled(self, key: str) -> bool:
+        with self._lock:
+            return key not in self.config.disabled_devices
+
+    def set_device_enabled(self, key: str, enabled: bool) -> None:
+        with self._lock:
+            disabled = list(self.config.disabled_devices)
+            if enabled:
+                disabled = [k for k in disabled if k != key]
+            elif key not in disabled:
+                disabled.append(key)
+            self.config.disabled_devices = disabled
+            save_config(self.config)
+
+            for dev in self._devices:
+                if device_key(dev.info) == key and dev.is_open:
+                    dev.set_autonomous_mode(not enabled)
+            self._dirty = True
+            self._last_uniform_sent = None
+        self._notify_status()
+
+    def _active_devices_unlocked(self) -> List[HidLampArrayDevice]:
+        disabled = set(self.config.disabled_devices)
+        return [d for d in self._devices if device_key(d.info) not in disabled]
+
     @property
     def power_state_label(self) -> str:
+        lang = self.config.language
+        if self._session_inactive:
+            return tr(lang, "state_other_user")
         if self._sleeping:
-            return "Uyku Modu"
+            return tr(lang, "state_sleep")
         if self._display_off:
-            return "Ekran Kapalı"
+            return tr(lang, "state_display_off")
         if self._locked:
-            return "Kilit Ekranı"
-        return "Aktif"
+            return tr(lang, "state_lock")
+        return tr(lang, "state_active")
 
     def start(self) -> None:
         if self._running:
@@ -78,6 +115,8 @@ class LampFlowEngine:
             for info in infos:
                 dev = HidLampArrayDevice(info)
                 if dev.open():
+                    if device_key(info) in self.config.disabled_devices:
+                        dev.set_autonomous_mode(True)
                     self._devices.append(dev)
             self._dirty = True
             self._last_uniform_sent = None
@@ -121,7 +160,7 @@ class LampFlowEngine:
             elif event == "sleep":
                 self._sleeping = True
                 if self.config.on_sleep == "off":
-                    for dev in self._devices:
+                    for dev in self._active_devices_unlocked():
                         if dev.is_open:
                             dev.set_all_color(0, 0, 0, 255)
             elif event == "resume":
@@ -132,6 +171,16 @@ class LampFlowEngine:
                 self._locked = True
             elif event == "unlock":
                 self._locked = False
+            elif event == "session_disconnect":
+                # Another Windows user became active: release HID handles so their LampFlow takes over
+                self._session_inactive = True
+                for dev in self._devices:
+                    dev.close(restore_autonomous=False)
+            elif event == "session_connect":
+                # Switched back to this Windows user: reload config & reclaim HID devices
+                self._session_inactive = False
+                self._display_off = False
+                self._last_reconnect = 0.0
             self._dirty = True
             self._last_uniform_sent = None
         self._notify_status()
@@ -146,12 +195,18 @@ class LampFlowEngine:
 
     def get_status_summary(self) -> str:
         with self._lock:
+            lang = self.config.language
             if not self._devices:
-                return "LampArray cihaz bulunamadı"
-            d = self._devices[0].info
-            extra = f" (+{len(self._devices)-1})" if len(self._devices) > 1 else ""
+                return tr(lang, "status_none")
+            active = self._active_devices_unlocked()
+            total_leds = sum(d.info.lamp_count for d in active)
             state = self.power_state_label
-            return f"{d.product}{extra} • {d.lamp_count} LED • {state}"
+            if not active:
+                return tr(lang, "status_all_disabled", total=len(self._devices), state=state)
+            if len(active) == 1:
+                d = active[0].info
+                return f"{d.product} • {d.lamp_count} LED • {state}"
+            return tr(lang, "status_multi", active=len(active), total=len(self._devices), leds=total_leds, state=state)
 
     def _resolve_override(self) -> Tuple[Optional[str], float, Optional[RGB]]:
         """Return (mode_override, brightness_multiplier, fixed_color)."""
@@ -177,30 +232,43 @@ class LampFlowEngine:
     def _loop(self) -> None:
         t0 = time.perf_counter()
         last_preview_t = 0.0
+        _winmm.timeBeginPeriod(1)
+        try:
+            self._run_loop_body(t0, last_preview_t)
+        finally:
+            _winmm.timeEndPeriod(1)
 
+    def _run_loop_body(self, t0: float, last_preview_t: float) -> None:
         while self._running:
             now = time.perf_counter()
             t = now - t0
 
             with self._lock:
+                session_inactive = self._session_inactive
                 cfg = self.config
-                fps = max(5, min(40, cfg.fps))
+                fps = max(50, min(60, cfg.fps))
                 override_mode, dim_mult, fixed_col = self._resolve_override()
-                devices = list(self._devices)
-                need_rescan = (not devices) or any(not d.is_open for d in devices)
+                all_devices = list(self._devices)
+                devices = self._active_devices_unlocked()
+                need_rescan = (not all_devices) or any(not d.is_open for d in all_devices)
                 dirty = self._dirty
                 self._dirty = False
+
+            if session_inactive:
+                time.sleep(0.25)
+                continue
 
             if need_rescan and (now - self._last_reconnect) > 3.0:
                 self._last_reconnect = now
                 self.rescan_devices()
                 with self._lock:
-                    devices = list(self._devices)
+                    devices = self._active_devices_unlocked()
 
             brightness = (cfg.brightness / 100.0) * dim_mult
             primary = hex_to_rgb(cfg.primary_color)
             secondary = hex_to_rgb(cfg.secondary_color)
             preview_colors: List[RGB] = []
+            frame_dt = 1.0 / fps
 
             if override_mode == "off":
                 col = (0, 0, 0)
@@ -209,7 +277,7 @@ class LampFlowEngine:
                         dev.set_all_color(0, 0, 0, 255)
                     self._last_uniform_sent = col
                 preview_colors = [col] * 24
-                time.sleep(0.15)
+                time.sleep(0.12)
             elif override_mode == "color" and fixed_col is not None:
                 col = scale_rgb(fixed_col, cfg.brightness / 100.0)
                 if dirty or self._last_uniform_sent != col:
@@ -217,7 +285,7 @@ class LampFlowEngine:
                         dev.set_all_color(col[0], col[1], col[2], 255)
                     self._last_uniform_sent = col
                 preview_colors = [col] * 24
-                time.sleep(0.15)
+                time.sleep(0.12)
             elif self._renderer.is_per_led(cfg.effect):
                 self._last_uniform_sent = None
                 max_leds = max((d.info.lamp_count for d in devices), default=24)
@@ -228,24 +296,29 @@ class LampFlowEngine:
                     dev.set_led_colors(colors[: dev.info.lamp_count], 255)
                 preview_colors = colors[:24]
                 elapsed = time.perf_counter() - now
-                time.sleep(max(0.01, (1.0 / fps) - elapsed))
+                rem = frame_dt - elapsed
+                if rem > 0.002:
+                    time.sleep(rem)
             else:
                 col = self._renderer.render_uniform(
                     cfg.effect, t, primary, secondary, brightness, cfg.speed
                 )
                 is_static = cfg.effect in ("static", "off")
                 if not is_static or dirty or self._last_uniform_sent != col:
-                    for dev in devices:
-                        dev.set_all_color(col[0], col[1], col[2], 255)
-                    self._last_uniform_sent = col
+                    if dirty or self._last_uniform_sent != col:
+                        for dev in devices:
+                            dev.set_all_color(col[0], col[1], col[2], 255)
+                        self._last_uniform_sent = col
                 preview_colors = [col] * 24
                 if is_static:
-                    time.sleep(0.12)
+                    time.sleep(0.10)
                 else:
                     elapsed = time.perf_counter() - now
-                    time.sleep(max(0.02, (1.0 / fps) - elapsed))
+                    rem = frame_dt - elapsed
+                    if rem > 0.002:
+                        time.sleep(rem)
 
-            if self._on_preview and preview_colors and (now - last_preview_t) >= 0.06:
+            if self._on_preview and preview_colors and (now - last_preview_t) >= 0.05:
                 last_preview_t = now
                 try:
                     self._on_preview(preview_colors)

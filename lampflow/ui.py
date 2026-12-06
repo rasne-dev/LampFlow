@@ -1,13 +1,16 @@
 """Modern dark-mode Windows desktop UI for LampFlow."""
 
 import ctypes
+import getpass
 import tkinter as tk
-from tkinter import colorchooser, ttk
+from tkinter import ttk
 from typing import Dict, List
 
+from .color_picker import open_color_picker
 from .config import is_autostart_enabled, set_autostart
 from .effects import EFFECTS, RGB, rgb_to_hex
-from .engine import LampFlowEngine
+from .engine import LampFlowEngine, device_key
+from .i18n import display_off_options, lock_options, sleep_options, tr
 from .tray import TrayIcon
 
 BG = "#0F1117"
@@ -28,24 +31,6 @@ PRESET_COLORS = [
     "#14B8A6", "#FFFFFF",
 ]
 
-DISPLAY_OFF_OPTIONS = [
-    ("off", "Işıkları Kapat (Önerilen)"),
-    ("dim", "Parlaklığı Kıs (%10)"),
-    ("color", "Özel Sabit Renk"),
-    ("keep", "Değiştirme"),
-]
-
-SLEEP_OPTIONS = [
-    ("off", "Işıkları Kapat (Önerilen)"),
-    ("keep", "Değiştirme"),
-]
-
-LOCK_OPTIONS = [
-    ("keep", "Değiştirme"),
-    ("off", "Işıkları Kapat"),
-    ("dim", "Parlaklığı Kıs (%15)"),
-]
-
 
 def _enable_dark_titlebar(root: tk.Tk) -> None:
     try:
@@ -62,8 +47,8 @@ class LampFlowApp:
     def __init__(self, start_minimized: bool = False):
         self.root = tk.Tk()
         self.root.title("LampFlow — RGB Kontrolcü")
-        self.root.geometry("760x720")
-        self.root.minsize(700, 650)
+        self.root.geometry("780x760")
+        self.root.minsize(640, 460)
         self.root.configure(bg=BG)
         _enable_dark_titlebar(self.root)
 
@@ -76,10 +61,13 @@ class LampFlowApp:
             on_toggle=lambda: self.root.after(0, self._on_toggle_master),
             on_exit=lambda: self.root.after(0, self.quit_app),
             is_on_fn=lambda: self.engine.config.master_on,
+            lang_fn=lambda: self.engine.config.language,
         )
 
         self._effect_cards: Dict[str, tk.Frame] = {}
         self._effect_labels: Dict[str, tuple] = {}
+        self._device_vars: Dict[str, tk.BooleanVar] = {}
+        self._section_labels: Dict[str, tk.Label] = {}
         self._preview_rects: List[int] = []
 
         self._setup_styles()
@@ -104,11 +92,49 @@ class LampFlowApp:
                   selectforeground=[("readonly", TEXT)])
         style.configure("Dark.Horizontal.TScale", background=SURFACE, troughcolor=SURFACE_ALT,
                         bordercolor=SURFACE, lightcolor=ACCENT, darkcolor=ACCENT)
+        style.configure("Dark.Vertical.TScrollbar", background=SURFACE_ALT, troughcolor=BG,
+                        bordercolor=BG, arrowcolor=TEXT_MUTED, gripcount=0)
+        style.map("Dark.Vertical.TScrollbar", background=[("active", BORDER)])
 
     def _build_ui(self) -> None:
-        # Scrollable main container
-        outer = tk.Frame(self.root, bg=BG)
-        outer.pack(fill="both", expand=True, padx=18, pady=14)
+        # Scrollable main container with mouse-wheel support
+        scroll_wrap = tk.Frame(self.root, bg=BG)
+        scroll_wrap.pack(fill="both", expand=True)
+
+        self._scroll_canvas = tk.Canvas(scroll_wrap, bg=BG, highlightthickness=0, bd=0)
+        vbar = ttk.Scrollbar(
+            scroll_wrap, orient="vertical", style="Dark.Vertical.TScrollbar",
+            command=self._scroll_canvas.yview
+        )
+        self._scroll_canvas.configure(yscrollcommand=vbar.set)
+
+        vbar.pack(side="right", fill="y")
+        self._scroll_canvas.pack(side="left", fill="both", expand=True)
+
+        outer = tk.Frame(self._scroll_canvas, bg=BG)
+        self._scroll_win_id = self._scroll_canvas.create_window((0, 0), window=outer, anchor="nw")
+
+        def _on_frame_configure(_event=None):
+            self._scroll_canvas.configure(scrollregion=self._scroll_canvas.bbox("all"))
+
+        def _on_canvas_configure(event):
+            self._scroll_canvas.itemconfig(self._scroll_win_id, width=event.width)
+
+        def _on_mousewheel(event):
+            bbox = self._scroll_canvas.bbox("all")
+            if not bbox:
+                return
+            if (bbox[3] - bbox[1]) > self._scroll_canvas.winfo_height():
+                self._scroll_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        outer.bind("<Configure>", _on_frame_configure)
+        self._scroll_canvas.bind("<Configure>", _on_canvas_configure)
+        self.root.bind_all("<MouseWheel>", _on_mousewheel)
+
+        # Inner padding frame
+        content = tk.Frame(outer, bg=BG)
+        content.pack(fill="both", expand=True, padx=18, pady=14)
+        outer = content
 
         # --- HEADER ---
         header = tk.Frame(outer, bg=BG)
@@ -132,6 +158,13 @@ class LampFlowApp:
         btn_row = tk.Frame(header, bg=BG)
         btn_row.pack(side="right")
 
+        self.lang_btn = tk.Button(
+            btn_row, text="TR / EN", font=("Segoe UI Semibold", 9),
+            bg=SURFACE_ALT, fg=ACCENT, activebackground=BORDER, activeforeground=ACCENT,
+            bd=0, padx=10, pady=7, cursor="hand2", command=self._on_toggle_language
+        )
+        self.lang_btn.pack(side="left", padx=(0, 8))
+
         self.rescan_btn = tk.Button(
             btn_row, text="Yenile", font=("Segoe UI", 9),
             bg=SURFACE_ALT, fg=TEXT, activebackground=BORDER, activeforeground=TEXT,
@@ -154,8 +187,13 @@ class LampFlowApp:
         self.preview_canvas.pack(fill="x", padx=8, pady=8)
         self.preview_canvas.bind("<Configure>", self._draw_preview_slots)
 
+        # --- DETECTED DEVICES ---
+        dev_card = self._make_section(outer, "sec_devices")
+        self.devices_body = tk.Frame(dev_card, bg=SURFACE)
+        self.devices_body.pack(fill="x", padx=14, pady=(0, 10))
+
         # --- EFFECTS GRID ---
-        fx_card = self._make_section(outer, "Aydınlatma Efektleri")
+        fx_card = self._make_section(outer, "sec_effects")
         grid = tk.Frame(fx_card, bg=SURFACE)
         grid.pack(fill="x", padx=12, pady=(0, 12))
         for col in range(3):
@@ -183,7 +221,7 @@ class LampFlowApp:
             self._effect_labels[fx_id] = (lbl_t, lbl_d)
 
         # --- COLORS & SLIDERS ---
-        ctrl_card = self._make_section(outer, "Renk, Parlaklık ve Hız")
+        ctrl_card = self._make_section(outer, "sec_controls")
         ctrl_body = tk.Frame(ctrl_card, bg=SURFACE)
         ctrl_body.pack(fill="x", padx=14, pady=(0, 12))
 
@@ -192,18 +230,18 @@ class LampFlowApp:
         color_row.pack(fill="x", pady=(0, 10))
 
         self.primary_btn = tk.Button(
-            color_row, text="Ana Renk", font=("Segoe UI Semibold", 9),
-            bg="#00C8FF", fg="#0B0F17", bd=0, padx=12, pady=5, cursor="hand2",
-            command=lambda: self._pick_color("primary_color")
+            color_row, text="Ana Renk • #00C8FF", font=("Segoe UI Semibold", 9),
+            bg="#00C8FF", fg="#0B0F17", bd=0, padx=10, pady=5, cursor="hand2",
+            command=lambda: self._pick_color("primary_color", "pick_primary")
         )
         self.primary_btn.pack(side="left", padx=(0, 8))
 
         self.secondary_btn = tk.Button(
-            color_row, text="İkincil Renk", font=("Segoe UI Semibold", 9),
-            bg="#9B30FF", fg="#FFFFFF", bd=0, padx=12, pady=5, cursor="hand2",
-            command=lambda: self._pick_color("secondary_color")
+            color_row, text="İkincil • #9B30FF", font=("Segoe UI Semibold", 9),
+            bg="#9B30FF", fg="#FFFFFF", bd=0, padx=10, pady=5, cursor="hand2",
+            command=lambda: self._pick_color("secondary_color", "pick_secondary")
         )
-        self.secondary_btn.pack(side="left", padx=(0, 14))
+        self.secondary_btn.pack(side="left", padx=(0, 12))
 
         for hex_col in PRESET_COLORS:
             sw = tk.Button(
@@ -244,26 +282,23 @@ class LampFlowApp:
         ).pack(fill="x", pady=(3, 0))
 
         # --- POWER & DISPLAY RULES ---
-        pwr_card = self._make_section(outer, "Güç ve Ekran Kuralları")
+        pwr_card = self._make_section(outer, "sec_power")
         pwr_body = tk.Frame(pwr_card, bg=SURFACE)
         pwr_body.pack(fill="x", padx=14, pady=(0, 12))
         pwr_body.columnconfigure(1, weight=1)
 
         # Display off rule
-        tk.Label(pwr_body, text="Ekran kapandığında:", font=("Segoe UI", 9),
-                 bg=SURFACE, fg=TEXT).grid(row=0, column=0, sticky="w", pady=4, padx=(0, 12))
+        self.lbl_disp_off = tk.Label(pwr_body, text="", font=("Segoe UI", 9), bg=SURFACE, fg=TEXT)
+        self.lbl_disp_off.grid(row=0, column=0, sticky="w", pady=4, padx=(0, 12))
         self.disp_off_var = tk.StringVar()
-        self.disp_off_cb = ttk.Combobox(
-            pwr_body, textvariable=self.disp_off_var, state="readonly",
-            values=[lbl for _, lbl in DISPLAY_OFF_OPTIONS]
-        )
+        self.disp_off_cb = ttk.Combobox(pwr_body, textvariable=self.disp_off_var, state="readonly")
         self.disp_off_cb.grid(row=0, column=1, sticky="ew", pady=4)
         self.disp_off_cb.bind("<<ComboboxSelected>>", self._on_power_rule_change)
 
         self.disp_color_btn = tk.Button(
             pwr_body, text="Renk", font=("Segoe UI", 8),
             bg="#1A0033", fg=TEXT, bd=0, padx=10, pady=4, cursor="hand2",
-            command=lambda: self._pick_color("on_display_off_color")
+            command=lambda: self._pick_color("on_display_off_color", "pick_disp_off")
         )
         self.disp_color_btn.grid(row=0, column=2, padx=(8, 0), pady=4)
 
@@ -275,55 +310,65 @@ class LampFlowApp:
         self.test_btn.grid(row=0, column=3, padx=(8, 0), pady=4)
 
         # Sleep rule
-        tk.Label(pwr_body, text="Uyku moduna geçince:", font=("Segoe UI", 9),
-                 bg=SURFACE, fg=TEXT).grid(row=1, column=0, sticky="w", pady=4, padx=(0, 12))
+        self.lbl_sleep = tk.Label(pwr_body, text="", font=("Segoe UI", 9), bg=SURFACE, fg=TEXT)
+        self.lbl_sleep.grid(row=1, column=0, sticky="w", pady=4, padx=(0, 12))
         self.sleep_var = tk.StringVar()
-        self.sleep_cb = ttk.Combobox(
-            pwr_body, textvariable=self.sleep_var, state="readonly",
-            values=[lbl for _, lbl in SLEEP_OPTIONS]
-        )
+        self.sleep_cb = ttk.Combobox(pwr_body, textvariable=self.sleep_var, state="readonly")
         self.sleep_cb.grid(row=1, column=1, sticky="ew", pady=4)
         self.sleep_cb.bind("<<ComboboxSelected>>", self._on_power_rule_change)
 
         # Lock screen rule
-        tk.Label(pwr_body, text="Kilit ekranında (Win+L):", font=("Segoe UI", 9),
-                 bg=SURFACE, fg=TEXT).grid(row=2, column=0, sticky="w", pady=4, padx=(0, 12))
+        self.lbl_lock = tk.Label(pwr_body, text="", font=("Segoe UI", 9), bg=SURFACE, fg=TEXT)
+        self.lbl_lock.grid(row=2, column=0, sticky="w", pady=4, padx=(0, 12))
         self.lock_var = tk.StringVar()
-        self.lock_cb = ttk.Combobox(
-            pwr_body, textvariable=self.lock_var, state="readonly",
-            values=[lbl for _, lbl in LOCK_OPTIONS]
-        )
+        self.lock_cb = ttk.Combobox(pwr_body, textvariable=self.lock_var, state="readonly")
         self.lock_cb.grid(row=2, column=1, sticky="ew", pady=4)
         self.lock_cb.bind("<<ComboboxSelected>>", self._on_power_rule_change)
 
         # --- SYSTEM OPTIONS ---
-        sys_card = self._make_section(outer, "Sistem Ayarları")
+        sys_card = self._make_section(outer, "sec_system")
         sys_body = tk.Frame(sys_card, bg=SURFACE)
         sys_body.pack(fill="x", padx=14, pady=(0, 10))
+
+        self.user_info_lbl = tk.Label(
+            sys_body, text="", font=("Segoe UI", 8), bg=SURFACE, fg=TEXT_MUTED, anchor="w"
+        )
+        self.user_info_lbl.pack(fill="x", pady=(0, 6))
 
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         self.tray_close_var = tk.BooleanVar(value=True)
         self.start_min_var = tk.BooleanVar(value=False)
 
-        for var, label, cmd in [
-            (self.autostart_var, "Windows başlangıcında otomatik başlat", self._on_autostart_toggle),
-            (self.tray_close_var, "Pencereyi kapatınca sistem tepsisine gizle", self._on_sys_opt_change),
-            (self.start_min_var, "Küçültülmüş (tepside) başlat", self._on_sys_opt_change),
-        ]:
-            tk.Checkbutton(
-                sys_body, text=label, variable=var, command=cmd,
-                font=("Segoe UI", 9), bg=SURFACE, fg=TEXT,
-                selectcolor=SURFACE_ALT, activebackground=SURFACE, activeforeground=TEXT,
-                cursor="hand2"
-            ).pack(side="left", padx=(0, 14))
+        self.cb_autostart = tk.Checkbutton(
+            sys_body, text="", variable=self.autostart_var, command=self._on_autostart_toggle,
+            font=("Segoe UI", 9), bg=SURFACE, fg=TEXT, anchor="w",
+            selectcolor=SURFACE_ALT, activebackground=SURFACE, activeforeground=TEXT, cursor="hand2"
+        )
+        self.cb_autostart.pack(fill="x", anchor="w", pady=2)
 
-    def _make_section(self, parent: tk.Widget, title: str) -> tk.Frame:
+        self.cb_tray_close = tk.Checkbutton(
+            sys_body, text="", variable=self.tray_close_var, command=self._on_sys_opt_change,
+            font=("Segoe UI", 9), bg=SURFACE, fg=TEXT, anchor="w",
+            selectcolor=SURFACE_ALT, activebackground=SURFACE, activeforeground=TEXT, cursor="hand2"
+        )
+        self.cb_tray_close.pack(fill="x", anchor="w", pady=2)
+
+        self.cb_start_min = tk.Checkbutton(
+            sys_body, text="", variable=self.start_min_var, command=self._on_sys_opt_change,
+            font=("Segoe UI", 9), bg=SURFACE, fg=TEXT, anchor="w",
+            selectcolor=SURFACE_ALT, activebackground=SURFACE, activeforeground=TEXT, cursor="hand2"
+        )
+        self.cb_start_min.pack(fill="x", anchor="w", pady=2)
+
+    def _make_section(self, parent: tk.Widget, title_key: str) -> tk.Frame:
         card = tk.Frame(parent, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1)
         card.pack(fill="x", pady=(0, 10))
-        tk.Label(
-            card, text=title, font=("Segoe UI Semibold", 10),
+        lbl = tk.Label(
+            card, text="", font=("Segoe UI Semibold", 10),
             bg=SURFACE, fg=ACCENT, anchor="w"
-        ).pack(fill="x", padx=14, pady=(10, 8))
+        )
+        lbl.pack(fill="x", padx=14, pady=(10, 8))
+        self._section_labels[title_key] = lbl
         return card
 
     def _draw_preview_slots(self, _event=None) -> None:
@@ -351,46 +396,115 @@ class LampFlowApp:
 
     def _refresh_ui_from_config(self) -> None:
         cfg = self.engine.config
+        lang = cfg.language
+
+        # Window title & header buttons
+        self.root.title(tr(lang, "window_title"))
+        self.lang_btn.config(text="EN" if lang == "tr" else "TR")
+        self.rescan_btn.config(text=tr(lang, "refresh"))
+
+        # Section headings
+        for key, lbl in self._section_labels.items():
+            lbl.config(text=tr(lang, key))
 
         # Master button
         if cfg.master_on:
-            self.master_btn.config(text="● AÇIK", bg=SUCCESS, activebackground=SUCCESS)
+            self.master_btn.config(text=tr(lang, "master_on"), bg=SUCCESS, activebackground=SUCCESS)
         else:
-            self.master_btn.config(text="○ KAPALI", bg=DANGER, activebackground=DANGER)
+            self.master_btn.config(text=tr(lang, "master_off"), bg=DANGER, activebackground=DANGER)
 
-        # Effect highlight
+        # Effect cards & labels
         for fx_id, card in self._effect_cards.items():
             active = (fx_id == cfg.effect)
             bg = SURFACE_ACTIVE if active else SURFACE_ALT
             border = ACCENT if active else BORDER
             card.config(bg=bg, highlightbackground=border)
             lbl_t, lbl_d = self._effect_labels[fx_id]
-            lbl_t.config(bg=bg, fg=ACCENT if active else TEXT)
-            lbl_d.config(bg=bg)
+            lbl_t.config(text=tr(lang, f"fx_{fx_id}_t"), bg=bg, fg=ACCENT if active else TEXT)
+            lbl_d.config(text=tr(lang, f"fx_{fx_id}_d"), bg=bg)
 
         # Colors
-        self.primary_btn.config(bg=cfg.primary_color)
-        self.secondary_btn.config(bg=cfg.secondary_color)
-        self.disp_color_btn.config(bg=cfg.on_display_off_color)
+        self.primary_btn.config(bg=cfg.primary_color, text=f"{tr(lang, 'primary_color')} • {cfg.primary_color}")
+        self.secondary_btn.config(bg=cfg.secondary_color, text=f"{tr(lang, 'secondary_color')} • {cfg.secondary_color}")
+        self.disp_color_btn.config(bg=cfg.on_display_off_color, text=tr(lang, "btn_color"))
+        self.test_btn.config(text=tr(lang, "btn_test"))
 
         # Sliders
         self.bright_var.set(cfg.brightness)
-        self.bright_lbl.config(text=f"Parlaklık: %{cfg.brightness}")
+        self.bright_lbl.config(text=tr(lang, "brightness", v=cfg.brightness))
         self.speed_var.set(cfg.speed)
-        self.speed_lbl.config(text=f"Efekt Hızı: %{cfg.speed}")
+        self.speed_lbl.config(text=tr(lang, "speed", v=cfg.speed))
 
         # Power rules
-        disp_map = dict(DISPLAY_OFF_OPTIONS)
-        sleep_map = dict(SLEEP_OPTIONS)
-        lock_map = dict(LOCK_OPTIONS)
-        self.disp_off_var.set(disp_map.get(cfg.on_display_off, DISPLAY_OFF_OPTIONS[0][1]))
-        self.sleep_var.set(sleep_map.get(cfg.on_sleep, SLEEP_OPTIONS[0][1]))
-        self.lock_var.set(lock_map.get(cfg.on_lock, LOCK_OPTIONS[0][1]))
+        self.lbl_disp_off.config(text=tr(lang, "lbl_display_off"))
+        self.lbl_sleep.config(text=tr(lang, "lbl_sleep"))
+        self.lbl_lock.config(text=tr(lang, "lbl_lock"))
+
+        d_opts = display_off_options(lang)
+        s_opts = sleep_options(lang)
+        l_opts = lock_options(lang)
+        self.disp_off_cb.config(values=[lbl for _, lbl in d_opts])
+        self.sleep_cb.config(values=[lbl for _, lbl in s_opts])
+        self.lock_cb.config(values=[lbl for _, lbl in l_opts])
+        self.disp_off_var.set(dict(d_opts).get(cfg.on_display_off, d_opts[0][1]))
+        self.sleep_var.set(dict(s_opts).get(cfg.on_sleep, s_opts[0][1]))
+        self.lock_var.set(dict(l_opts).get(cfg.on_lock, l_opts[0][1]))
 
         # System options
+        self.user_info_lbl.config(text=tr(lang, "active_user", user=getpass.getuser()))
+        self.cb_autostart.config(text=tr(lang, "opt_autostart"))
+        self.cb_tray_close.config(text=tr(lang, "opt_tray_close"))
+        self.cb_start_min.config(text=tr(lang, "opt_start_min"))
         self.autostart_var.set(is_autostart_enabled())
         self.tray_close_var.set(cfg.minimize_to_tray)
         self.start_min_var.set(cfg.start_minimized)
+        self._rebuild_device_list()
+        self.status_var.set(self.engine.get_status_summary())
+
+    def _rebuild_device_list(self) -> None:
+        for child in self.devices_body.winfo_children():
+            child.destroy()
+        self._device_vars.clear()
+
+        lang = self.engine.config.language
+        devs = self.engine.devices
+        if not devs:
+            tk.Label(
+                self.devices_body,
+                text=tr(lang, "no_devices"),
+                font=("Segoe UI", 9), bg=SURFACE, fg=TEXT_MUTED, anchor="w"
+            ).pack(fill="x", pady=2)
+            return
+
+        for info in devs:
+            key = device_key(info)
+            enabled = self.engine.is_device_enabled(key)
+            var = tk.BooleanVar(value=enabled)
+            self._device_vars[key] = var
+
+            row = tk.Frame(self.devices_body, bg=SURFACE_ALT, highlightbackground=BORDER, highlightthickness=1)
+            row.pack(fill="x", pady=3)
+
+            cb = tk.Checkbutton(
+                row,
+                text=f"{info.product}",
+                variable=var,
+                font=("Segoe UI Semibold", 9),
+                bg=SURFACE_ALT, fg=TEXT,
+                selectcolor=SURFACE, activebackground=SURFACE_ALT, activeforeground=TEXT,
+                cursor="hand2",
+                command=lambda k=key, v=var: self._on_device_toggle(k, v.get()),
+            )
+            cb.pack(side="left", padx=(8, 6), pady=5)
+
+            meta = f"{info.manufacturer} • {info.lamp_count} LED • {info.vendor_id:04X}:{info.product_id:04X}"
+            tk.Label(
+                row, text=meta, font=("Segoe UI", 8),
+                bg=SURFACE_ALT, fg=TEXT_MUTED
+            ).pack(side="right", padx=10, pady=5)
+
+    def _on_device_toggle(self, key: str, enabled: bool) -> None:
+        self.engine.set_device_enabled(key, enabled)
         self.status_var.set(self.engine.get_status_summary())
 
     def _select_effect(self, fx_id: str) -> None:
@@ -401,15 +515,21 @@ class LampFlowApp:
         self.engine.toggle_master()
         self._refresh_ui_from_config()
 
+    def _on_toggle_language(self) -> None:
+        new_lang = "en" if self.engine.config.language == "tr" else "tr"
+        self.engine.update_config(language=new_lang)
+        self._refresh_ui_from_config()
+
     def _on_rescan(self) -> None:
         self.engine.rescan_devices()
         self._refresh_ui_from_config()
 
-    def _pick_color(self, field: str) -> None:
+    def _pick_color(self, field: str, title_key: str = "pick_primary") -> None:
+        lang = self.engine.config.language
         cur = getattr(self.engine.config, field)
-        chosen = colorchooser.askcolor(color=cur, title="Renk Seç", parent=self.root)
-        if chosen and chosen[1]:
-            self.engine.update_config(**{field: chosen[1].upper()})
+        chosen = open_color_picker(self.root, initial_hex=cur, title=tr(lang, title_key), lang=lang)
+        if chosen:
+            self.engine.update_config(**{field: chosen.upper()})
             self._refresh_ui_from_config()
 
     def _set_primary_color(self, hex_col: str) -> None:
@@ -418,18 +538,19 @@ class LampFlowApp:
 
     def _on_brightness_change(self, val: str) -> None:
         v = int(float(val))
-        self.bright_lbl.config(text=f"Parlaklık: %{v}")
+        self.bright_lbl.config(text=tr(self.engine.config.language, "brightness", v=v))
         self.engine.update_config(brightness=v)
 
     def _on_speed_change(self, val: str) -> None:
         v = int(float(val))
-        self.speed_lbl.config(text=f"Efekt Hızı: %{v}")
+        self.speed_lbl.config(text=tr(self.engine.config.language, "speed", v=v))
         self.engine.update_config(speed=v)
 
     def _on_power_rule_change(self, _event=None) -> None:
-        disp_inv = {lbl: key for key, lbl in DISPLAY_OFF_OPTIONS}
-        sleep_inv = {lbl: key for key, lbl in SLEEP_OPTIONS}
-        lock_inv = {lbl: key for key, lbl in LOCK_OPTIONS}
+        lang = self.engine.config.language
+        disp_inv = {lbl: key for key, lbl in display_off_options(lang)}
+        sleep_inv = {lbl: key for key, lbl in sleep_options(lang)}
+        lock_inv = {lbl: key for key, lbl in lock_options(lang)}
         self.engine.update_config(
             on_display_off=disp_inv.get(self.disp_off_var.get(), "off"),
             on_sleep=sleep_inv.get(self.sleep_var.get(), "off"),
