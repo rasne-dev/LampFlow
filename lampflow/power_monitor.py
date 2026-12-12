@@ -25,7 +25,6 @@ WTS_SESSION_UNLOCK = 0x8
 NOTIFY_FOR_THIS_SESSION = 0
 
 DEVICE_NOTIFY_WINDOW_HANDLE = 0
-HWND_MESSAGE = ctypes.c_void_p(-3)
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -86,6 +85,9 @@ user32.CreateWindowExW.argtypes = [
 user32.RegisterPowerSettingNotification.restype = ctypes.c_void_p
 user32.RegisterPowerSettingNotification.argtypes = [wintypes.HWND, ctypes.POINTER(GUID), wintypes.DWORD]
 user32.UnregisterPowerSettingNotification.argtypes = [ctypes.c_void_p]
+user32.RegisterSuspendResumeNotification.restype = ctypes.c_void_p
+user32.RegisterSuspendResumeNotification.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+user32.UnregisterSuspendResumeNotification.argtypes = [ctypes.c_void_p]
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.DestroyWindow.argtypes = [wintypes.HWND]
 user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
@@ -114,6 +116,7 @@ class PowerMonitor:
         self._thread: Optional[threading.Thread] = None
         self._hwnd: Optional[int] = None
         self._power_handle: Optional[int] = None
+        self._suspend_handle: Optional[int] = None
         self._wndproc_ref: Optional[WNDPROC] = None
         self._running = False
 
@@ -181,10 +184,13 @@ class PowerMonitor:
         wc.lpszClassName = class_name
         user32.RegisterClassExW(ctypes.byref(wc))
 
+        # A hidden top-level window (never shown) is used instead of a message-only
+        # (HWND_MESSAGE) window: message-only windows do not receive broadcast
+        # messages such as WM_POWERBROADCAST / PBT_APMSUSPEND.
         hwnd = user32.CreateWindowExW(
             0, class_name, "LampFlowPowerMonitor", 0,
             0, 0, 0, 0,
-            HWND_MESSAGE, None, hinst, None,
+            None, None, hinst, None,
         )
         if not hwnd:
             return
@@ -193,6 +199,11 @@ class PowerMonitor:
         self._power_handle = user32.RegisterPowerSettingNotification(
             hwnd, ctypes.byref(GUID_CONSOLE_DISPLAY_STATE), DEVICE_NOTIFY_WINDOW_HANDLE
         )
+        try:
+            # Explicit suspend/resume registration (Windows 8+), delivered directly to this window.
+            self._suspend_handle = user32.RegisterSuspendResumeNotification(hwnd, DEVICE_NOTIFY_WINDOW_HANDLE)
+        except Exception:
+            self._suspend_handle = None
         wtsapi32.WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)
 
         msg = wintypes.MSG()
@@ -203,6 +214,9 @@ class PowerMonitor:
         if self._power_handle:
             user32.UnregisterPowerSettingNotification(self._power_handle)
             self._power_handle = None
+        if self._suspend_handle:
+            user32.UnregisterSuspendResumeNotification(self._suspend_handle)
+            self._suspend_handle = None
         wtsapi32.WTSUnRegisterSessionNotification(hwnd)
         user32.DestroyWindow(hwnd)
         self._hwnd = None

@@ -14,6 +14,9 @@ from .i18n import tr
 from .power_monitor import PowerMonitor
 
 
+UNIFORM_KEEPALIVE_S = 1.0
+
+
 def device_key(info: LampArrayInfo) -> str:
     return f"{info.vendor_id:04X}:{info.product_id:04X}:{info.product}"
 
@@ -30,6 +33,7 @@ class LampFlowEngine:
         self._power_monitor = PowerMonitor(self._on_power_event)
 
         self._lock = threading.Lock()
+        self._wake = threading.Event()  # set to interrupt the render loop's idle wait
         self._running = False
         self._thread: Optional[threading.Thread] = None
 
@@ -40,7 +44,9 @@ class LampFlowEngine:
         self._session_inactive = False
         self._last_reconnect = 0.0
         self._last_uniform_sent: Optional[RGB] = None
+        self._last_uniform_time = 0.0
         self._dirty = True
+        self._wake.set()
 
     @property
     def devices(self) -> List[LampArrayInfo]:
@@ -65,6 +71,7 @@ class LampFlowEngine:
                 if device_key(dev.info) == key and dev.is_open:
                     dev.set_autonomous_mode(not enabled)
             self._dirty = True
+            self._wake.set()
             self._last_uniform_sent = None
         self._notify_status()
 
@@ -119,6 +126,7 @@ class LampFlowEngine:
                         dev.set_autonomous_mode(True)
                     self._devices.append(dev)
             self._dirty = True
+            self._wake.set()
             self._last_uniform_sent = None
         self._notify_status()
         return [d.info for d in self._devices]
@@ -129,6 +137,7 @@ class LampFlowEngine:
                 if hasattr(self.config, k):
                     setattr(self.config, k, v)
             self._dirty = True
+            self._wake.set()
             self._last_uniform_sent = None
             save_config(self.config)
         self._notify_status()
@@ -137,6 +146,7 @@ class LampFlowEngine:
         with self._lock:
             self.config.master_on = not self.config.master_on
             self._dirty = True
+            self._wake.set()
             self._last_uniform_sent = None
             save_config(self.config)
             val = self.config.master_on
@@ -159,10 +169,6 @@ class LampFlowEngine:
                 self._display_off = False
             elif event == "sleep":
                 self._sleeping = True
-                if self.config.on_sleep == "off":
-                    for dev in self._active_devices_unlocked():
-                        if dev.is_open:
-                            dev.set_all_color(0, 0, 0, 255)
             elif event == "resume":
                 self._sleeping = False
                 self._display_off = False
@@ -182,8 +188,26 @@ class LampFlowEngine:
                 self._display_off = False
                 self._last_reconnect = 0.0
             self._dirty = True
+            self._wake.set()
             self._last_uniform_sent = None
+            if event in ("display_off", "sleep", "lock"):
+                # Apply immediately: Windows may suspend/throttle the process right
+                # after these events, before the render loop gets another frame.
+                self._push_override_unlocked()
         self._notify_status()
+
+    def _push_override_unlocked(self) -> None:
+        """Send the current 'off'/'color' power override to all active devices now."""
+        mode, _, fixed = self._resolve_override()
+        if mode == "off":
+            col: RGB = (0, 0, 0)
+        elif mode == "color" and fixed is not None:
+            col = scale_rgb(fixed, self.config.brightness / 100.0)
+        else:
+            return
+        for dev in self._active_devices_unlocked():
+            if dev.is_open:
+                dev.set_all_color(col[0], col[1], col[2], 255)
 
     def _notify_status(self) -> None:
         if not self._on_status:
@@ -229,6 +253,11 @@ class LampFlowEngine:
                 return (None, 0.15, None)
         return (None, 1.0, None)
 
+    def _idle_wait(self, seconds: float) -> None:
+        """Sleep up to `seconds`, returning early when a power/config change arrives."""
+        if self._wake.wait(seconds):
+            self._wake.clear()
+
     def _loop(self) -> None:
         t0 = time.perf_counter()
         last_preview_t = 0.0
@@ -270,22 +299,33 @@ class LampFlowEngine:
             preview_colors: List[RGB] = []
             frame_dt = 1.0 / fps
 
+            # Re-send static colors periodically so that Windows Dynamic Lighting or the
+            # device firmware cannot silently take the LEDs back (e.g. after display off).
+            stale = (now - self._last_uniform_time) >= UNIFORM_KEEPALIVE_S
+
             if override_mode == "off":
                 col = (0, 0, 0)
-                if dirty or self._last_uniform_sent != col:
+                if dirty or stale or self._last_uniform_sent != col:
                     for dev in devices:
+                        if stale:
+                            # Reclaim the device in case Windows switched it back to autonomous mode.
+                            dev.set_autonomous_mode(False)
                         dev.set_all_color(0, 0, 0, 255)
                     self._last_uniform_sent = col
+                    self._last_uniform_time = now
                 preview_colors = [col] * 24
-                time.sleep(0.12)
+                self._idle_wait(0.12)
             elif override_mode == "color" and fixed_col is not None:
                 col = scale_rgb(fixed_col, cfg.brightness / 100.0)
-                if dirty or self._last_uniform_sent != col:
+                if dirty or stale or self._last_uniform_sent != col:
                     for dev in devices:
+                        if stale:
+                            dev.set_autonomous_mode(False)
                         dev.set_all_color(col[0], col[1], col[2], 255)
                     self._last_uniform_sent = col
+                    self._last_uniform_time = now
                 preview_colors = [col] * 24
-                time.sleep(0.12)
+                self._idle_wait(0.12)
             elif self._renderer.is_per_led(cfg.effect):
                 self._last_uniform_sent = None
                 max_leds = max((d.info.lamp_count for d in devices), default=24)
@@ -298,25 +338,25 @@ class LampFlowEngine:
                 elapsed = time.perf_counter() - now
                 rem = frame_dt - elapsed
                 if rem > 0.002:
-                    time.sleep(rem)
+                    self._idle_wait(rem)
             else:
                 col = self._renderer.render_uniform(
                     cfg.effect, t, primary, secondary, brightness, cfg.speed
                 )
                 is_static = cfg.effect in ("static", "off")
-                if not is_static or dirty or self._last_uniform_sent != col:
-                    if dirty or self._last_uniform_sent != col:
-                        for dev in devices:
-                            dev.set_all_color(col[0], col[1], col[2], 255)
-                        self._last_uniform_sent = col
+                if dirty or stale or self._last_uniform_sent != col:
+                    for dev in devices:
+                        dev.set_all_color(col[0], col[1], col[2], 255)
+                    self._last_uniform_sent = col
+                    self._last_uniform_time = now
                 preview_colors = [col] * 24
                 if is_static:
-                    time.sleep(0.10)
+                    self._idle_wait(0.10)
                 else:
                     elapsed = time.perf_counter() - now
                     rem = frame_dt - elapsed
                     if rem > 0.002:
-                        time.sleep(rem)
+                        self._idle_wait(rem)
 
             if self._on_preview and preview_colors and (now - last_preview_t) >= 0.05:
                 last_preview_t = now
