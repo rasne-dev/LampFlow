@@ -19,13 +19,14 @@
 - `lampflow/i18n.py` — Bilingual TR/EN localization strings and Windows locale detection.
 - `lampflow/power_monitor.py` — Hidden Win32 window listening to `GUID_CONSOLE_DISPLAY_STATE`, `PBT_APMSUSPEND`/`RESUME`, and `WM_WTSSESSION_CHANGE` (lock/unlock + fast user switching).
 - `lampflow/engine.py` — Background render loop, device reconnect, power rule resolution.
-- `lampflow/config.py` — `%APPDATA%\LampFlow\config.json` persistence & `HKCU\...\Run` autostart (supports both source and frozen `.exe`).
+- `lampflow/config.py` — `%APPDATA%\LampFlow\config.json` persistence (type-validated on load), `error.log` for swallowed exceptions, & `HKCU\...\Run` autostart (supports both source and frozen `.exe`).
 - `lampflow/tray.py` — Win32 `Shell_NotifyIconW` tray icon & context menu.
 - `lampflow/ui.py` — Dark-mode `tkinter` UI with native Windows 11 dark titlebar (`dwmapi`).
 - `release.bat` — Persistent release build script (supports `--dry-run`, version sync, PyInstaller build, artifact check).
 
 ## Conventions
 - Keep runtime dependencies at zero (stdlib + Win32 ctypes only).
+- Modules that set ctypes `argtypes` on Win32 functions shared with other modules (e.g. `RegisterClassExW`) use a private `ctypes.WinDLL(...)` instance, never the shared `ctypes.windll.*` object.
 - `dist/` and `build/` remain gitignored; release binaries (`LampFlow.exe`) are distributed via GitHub Releases, not committed into Git history.
 - Version string lives only in `lampflow/__init__.py` (`__version__ = "X.Y.Z"`).
 

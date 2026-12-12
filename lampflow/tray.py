@@ -3,13 +3,17 @@
 import ctypes
 from ctypes import wintypes
 import threading
+import time
 from typing import Callable, Optional
 
 from .i18n import tr
 
-user32 = ctypes.windll.user32
+# Private DLL instances: argtypes are stored per function object, and the shared
+# ctypes.windll.user32 is also configured by another module with its own WNDCLASSEXW
+# type, which made RegisterClassExW fail here with ArgumentError.
+user32 = ctypes.WinDLL("user32")
 shell32 = ctypes.windll.shell32
-kernel32 = ctypes.windll.kernel32
+kernel32 = ctypes.WinDLL("kernel32")
 gdi32 = ctypes.windll.gdi32
 
 WM_DESTROY = 0x0002
@@ -122,6 +126,8 @@ user32.CreateIconIndirect.restype = wintypes.HICON
 user32.CreateIconIndirect.argtypes = [ctypes.POINTER(ICONINFO)]
 user32.DestroyIcon.argtypes = [wintypes.HICON]
 shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+user32.RegisterWindowMessageW.restype = wintypes.UINT
+user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 gdi32.CreateBitmap.restype = wintypes.HBITMAP
@@ -186,6 +192,9 @@ class TrayIcon:
         self._lang_fn = lang_fn
         self._hwnd: Optional[int] = None
         self._hicon: Optional[int] = None
+        self._nid: Optional[NOTIFYICONDATAW] = None
+        # Explorer broadcasts this when the taskbar is (re)created, e.g. after explorer.exe restarts.
+        self._taskbar_created_msg = user32.RegisterWindowMessageW("TaskbarCreated")
         self._wndproc_ref: Optional[WNDPROC] = None
         self._thread: Optional[threading.Thread] = None
         self._running = False
@@ -217,7 +226,29 @@ class TrayIcon:
         user32.TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None)
         user32.DestroyMenu(menu)
 
+    def refresh_tooltip(self) -> None:
+        """Update the tray tooltip after a language change."""
+        nid = self._nid
+        if nid is None:
+            return
+        nid.szTip = tr(self._lang_fn(), "window_title")
+        nid.uFlags = NIF_TIP
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+
+    def _add_icon(self, attempts: int = 1) -> bool:
+        """Add the tray icon, retrying while the taskbar is not ready yet (early autostart)."""
+        for i in range(attempts):
+            if self._nid is not None and shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid)):
+                return True
+            if i + 1 < attempts:
+                time.sleep(1.0)
+        return False
+
     def _wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if self._taskbar_created_msg and msg == self._taskbar_created_msg:
+            self._add_icon()
+            return 0
         if msg == WM_TRAYICON:
             if lparam in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
                 self._on_open()
@@ -266,8 +297,9 @@ class TrayIcon:
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         nid.uCallbackMessage = WM_TRAYICON
         nid.hIcon = self._hicon
-        nid.szTip = "LampFlow — RGB Kontrolcü"
-        shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+        nid.szTip = tr(self._lang_fn(), "window_title")
+        self._nid = nid
+        self._add_icon(attempts=15)
 
         msg = wintypes.MSG()
         while self._running and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:

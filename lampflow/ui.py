@@ -3,15 +3,19 @@
 import ctypes
 import getpass
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from typing import Dict, List
 
 from .color_picker import open_color_picker
 from .config import is_autostart_enabled, set_autostart
-from .effects import EFFECTS, RGB, rgb_to_hex
+from .effects import EFFECTS, RGB, hex_to_rgb, rgb_to_hex
 from .engine import LampFlowEngine, device_key
 from .i18n import display_off_options, lock_options, sleep_options, tr
 from .tray import TrayIcon
+
+# Effects that actually render the user-chosen primary / secondary colors.
+PRIMARY_COLOR_EFFECTS = ("static", "breathing", "dual_wave")
+SECONDARY_COLOR_EFFECTS = ("dual_wave",)
 
 BG = "#0F1117"
 SURFACE = "#171B24"
@@ -30,6 +34,18 @@ PRESET_COLORS = [
     "#EF4444", "#F97316", "#FACC15", "#22C55E",
     "#14B8A6", "#FFFFFF",
 ]
+
+
+def _readable_fg(hex_color: str) -> str:
+    """Dark or light text, whichever is more readable on the given background color."""
+    r, g, b = hex_to_rgb(hex_color)
+    luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+    return "#0B0F17" if luminance > 0.55 else "#FFFFFF"
+
+
+def _style_color_button(btn: tk.Button, hex_color: str, text: str) -> None:
+    fg = _readable_fg(hex_color)
+    btn.config(bg=hex_color, fg=fg, activebackground=hex_color, activeforeground=fg, text=text)
 
 
 def _enable_dark_titlebar(root: tk.Tk) -> None:
@@ -69,6 +85,8 @@ class LampFlowApp:
         self._device_vars: Dict[str, tk.BooleanVar] = {}
         self._section_labels: Dict[str, tk.Label] = {}
         self._preview_rects: List[int] = []
+        self._shown_device_keys: List[str] = []
+        self._save_job = None  # pending debounced config save (slider drags)
 
         self._setup_styles()
         self._build_ui()
@@ -121,6 +139,11 @@ class LampFlowApp:
             self._scroll_canvas.itemconfig(self._scroll_win_id, width=event.width)
 
         def _on_mousewheel(event):
+            try:
+                if event.widget.winfo_toplevel() is not self.root:
+                    return
+            except (AttributeError, tk.TclError):
+                return
             bbox = self._scroll_canvas.bbox("all")
             if not bbox:
                 return
@@ -203,19 +226,25 @@ class LampFlowApp:
             r, c = divmod(idx, 3)
             card = tk.Frame(
                 grid, bg=SURFACE_ALT, highlightbackground=BORDER, highlightthickness=1,
-                cursor="hand2"
+                highlightcolor=TEXT, cursor="hand2", takefocus=1
             )
             card.grid(row=r, column=c, sticky="nsew", padx=4, pady=4)
 
             lbl_t = tk.Label(card, text=title, font=("Segoe UI Semibold", 9),
-                             bg=SURFACE_ALT, fg=TEXT, anchor="w")
+                             bg=SURFACE_ALT, fg=TEXT, anchor="w", justify="left")
             lbl_t.pack(fill="x", padx=10, pady=(7, 1))
             lbl_d = tk.Label(card, text=desc, font=("Segoe UI", 8),
-                             bg=SURFACE_ALT, fg=TEXT_MUTED, anchor="w")
+                             bg=SURFACE_ALT, fg=TEXT_MUTED, anchor="w", justify="left")
             lbl_d.pack(fill="x", padx=10, pady=(0, 7))
+            # Wrap long titles/descriptions instead of clipping them on narrow windows.
+            card.bind("<Configure>", lambda e, labels=(lbl_t, lbl_d): [
+                lb.config(wraplength=max(60, e.width - 24)) for lb in labels
+            ])
 
             for w in (card, lbl_t, lbl_d):
                 w.bind("<Button-1>", lambda _e, fid=fx_id: self._select_effect(fid))
+            for key in ("<Return>", "<space>"):
+                card.bind(key, lambda _e, fid=fx_id: self._select_effect(fid))
 
             self._effect_cards[fx_id] = card
             self._effect_labels[fx_id] = (lbl_t, lbl_d)
@@ -243,9 +272,12 @@ class LampFlowApp:
         )
         self.secondary_btn.pack(side="left", padx=(0, 12))
 
+        # Presets on their own row so they are not clipped on narrow windows
+        swatch_row = tk.Frame(ctrl_body, bg=SURFACE)
+        swatch_row.pack(fill="x", pady=(0, 10))
         for hex_col in PRESET_COLORS:
             sw = tk.Button(
-                color_row, bg=hex_col, activebackground=hex_col,
+                swatch_row, bg=hex_col, activebackground=hex_col,
                 width=2, height=1, bd=0, cursor="hand2",
                 command=lambda hc=hex_col: self._set_primary_color(hc)
             )
@@ -295,34 +327,39 @@ class LampFlowApp:
         self.disp_off_cb.grid(row=0, column=1, sticky="ew", pady=4)
         self.disp_off_cb.bind("<<ComboboxSelected>>", self._on_power_rule_change)
 
+        # Color + test actions sit under the combobox so it keeps its width on narrow windows
+        disp_actions = tk.Frame(pwr_body, bg=SURFACE)
+        disp_actions.grid(row=1, column=1, sticky="w", pady=(0, 4))
+
         self.disp_color_btn = tk.Button(
-            pwr_body, text="Renk", font=("Segoe UI", 8),
+            disp_actions, text="Renk", font=("Segoe UI", 8),
             bg="#1A0033", fg=TEXT, bd=0, padx=10, pady=4, cursor="hand2",
             command=lambda: self._pick_color("on_display_off_color", "pick_disp_off")
         )
-        self.disp_color_btn.grid(row=0, column=2, padx=(8, 0), pady=4)
+        self.disp_color_btn.pack(side="left")
 
         self.test_btn = tk.Button(
-            pwr_body, text="Test Et (3 sn)", font=("Segoe UI", 9),
+            disp_actions, text="Test Et (3 sn)", font=("Segoe UI", 9),
             bg=SURFACE_ALT, fg=ACCENT, activebackground=BORDER, activeforeground=ACCENT,
+            disabledforeground=TEXT_MUTED,
             bd=0, padx=12, pady=5, cursor="hand2", command=self._on_test_display_off
         )
-        self.test_btn.grid(row=0, column=3, padx=(8, 0), pady=4)
+        self.test_btn.pack(side="left", padx=(8, 0))
 
         # Sleep rule
         self.lbl_sleep = tk.Label(pwr_body, text="", font=("Segoe UI", 9), bg=SURFACE, fg=TEXT)
-        self.lbl_sleep.grid(row=1, column=0, sticky="w", pady=4, padx=(0, 12))
+        self.lbl_sleep.grid(row=2, column=0, sticky="w", pady=4, padx=(0, 12))
         self.sleep_var = tk.StringVar()
         self.sleep_cb = ttk.Combobox(pwr_body, textvariable=self.sleep_var, state="readonly")
-        self.sleep_cb.grid(row=1, column=1, sticky="ew", pady=4)
+        self.sleep_cb.grid(row=2, column=1, sticky="ew", pady=4)
         self.sleep_cb.bind("<<ComboboxSelected>>", self._on_power_rule_change)
 
         # Lock screen rule
         self.lbl_lock = tk.Label(pwr_body, text="", font=("Segoe UI", 9), bg=SURFACE, fg=TEXT)
-        self.lbl_lock.grid(row=2, column=0, sticky="w", pady=4, padx=(0, 12))
+        self.lbl_lock.grid(row=3, column=0, sticky="w", pady=4, padx=(0, 12))
         self.lock_var = tk.StringVar()
         self.lock_cb = ttk.Combobox(pwr_body, textvariable=self.lock_var, state="readonly")
-        self.lock_cb.grid(row=2, column=1, sticky="ew", pady=4)
+        self.lock_cb.grid(row=3, column=1, sticky="ew", pady=4)
         self.lock_cb.bind("<<ComboboxSelected>>", self._on_power_rule_change)
 
         # --- SYSTEM OPTIONS ---
@@ -331,9 +368,10 @@ class LampFlowApp:
         sys_body.pack(fill="x", padx=14, pady=(0, 10))
 
         self.user_info_lbl = tk.Label(
-            sys_body, text="", font=("Segoe UI", 8), bg=SURFACE, fg=TEXT_MUTED, anchor="w"
+            sys_body, text="", font=("Segoe UI", 8), bg=SURFACE, fg=TEXT_MUTED, anchor="w", justify="left"
         )
         self.user_info_lbl.pack(fill="x", pady=(0, 6))
+        self.user_info_lbl.bind("<Configure>", lambda e: e.widget.config(wraplength=max(120, e.width - 4)))
 
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         self.tray_close_var = tk.BooleanVar(value=True)
@@ -393,6 +431,9 @@ class LampFlowApp:
 
     def _update_status(self, text: str) -> None:
         self.status_var.set(text)
+        # The engine reconnects devices on its own (hot-plug, resume): keep the list in sync.
+        if [device_key(i) for i in self.engine.devices] != self._shown_device_keys:
+            self._rebuild_device_list()
 
     def _refresh_ui_from_config(self) -> None:
         cfg = self.engine.config
@@ -424,10 +465,13 @@ class LampFlowApp:
             lbl_d.config(text=tr(lang, f"fx_{fx_id}_d"), bg=bg)
 
         # Colors
-        self.primary_btn.config(bg=cfg.primary_color, text=f"{tr(lang, 'primary_color')} • {cfg.primary_color}")
-        self.secondary_btn.config(bg=cfg.secondary_color, text=f"{tr(lang, 'secondary_color')} • {cfg.secondary_color}")
-        self.disp_color_btn.config(bg=cfg.on_display_off_color, text=tr(lang, "btn_color"))
-        self.test_btn.config(text=tr(lang, "btn_test"))
+        _style_color_button(self.primary_btn, cfg.primary_color,
+                            f"{tr(lang, 'primary_color')} • {cfg.primary_color}")
+        _style_color_button(self.secondary_btn, cfg.secondary_color,
+                            f"{tr(lang, 'secondary_color')} • {cfg.secondary_color}")
+        _style_color_button(self.disp_color_btn, cfg.on_display_off_color, tr(lang, "btn_color"))
+        if str(self.test_btn["state"]) != "disabled":
+            self.test_btn.config(text=tr(lang, "btn_test"))
 
         # Sliders
         self.bright_var.set(cfg.brightness)
@@ -468,6 +512,7 @@ class LampFlowApp:
 
         lang = self.engine.config.language
         devs = self.engine.devices
+        self._shown_device_keys = [device_key(i) for i in devs]
         if not devs:
             tk.Label(
                 self.devices_body,
@@ -519,6 +564,7 @@ class LampFlowApp:
         new_lang = "en" if self.engine.config.language == "tr" else "tr"
         self.engine.update_config(language=new_lang)
         self._refresh_ui_from_config()
+        self.tray.refresh_tooltip()
 
     def _on_rescan(self) -> None:
         self.engine.rescan_devices()
@@ -529,22 +575,47 @@ class LampFlowApp:
         cur = getattr(self.engine.config, field)
         chosen = open_color_picker(self.root, initial_hex=cur, title=tr(lang, title_key), lang=lang)
         if chosen:
-            self.engine.update_config(**{field: chosen.upper()})
-            self._refresh_ui_from_config()
+            self._apply_color(field, chosen.upper())
 
     def _set_primary_color(self, hex_col: str) -> None:
-        self.engine.update_config(primary_color=hex_col)
+        self._apply_color("primary_color", hex_col)
+
+    def _apply_color(self, field: str, hex_col: str) -> None:
+        """Save a color and make it visible right away.
+
+        If the active effect does not use the chosen color (e.g. rainbow), switch to an
+        effect that does: primary -> static color, secondary -> dual-color wave.
+        """
+        changes = {field: hex_col}
+        effect = self.engine.config.effect
+        if field == "primary_color" and effect not in PRIMARY_COLOR_EFFECTS:
+            changes.update(effect="static", master_on=True)
+        elif field == "secondary_color" and effect not in SECONDARY_COLOR_EFFECTS:
+            changes.update(effect="dual_wave", master_on=True)
+        self.engine.update_config(**changes)
         self._refresh_ui_from_config()
 
     def _on_brightness_change(self, val: str) -> None:
         v = int(float(val))
         self.bright_lbl.config(text=tr(self.engine.config.language, "brightness", v=v))
-        self.engine.update_config(brightness=v)
+        self.engine.update_config(persist=False, brightness=v)
+        self._schedule_save()
 
     def _on_speed_change(self, val: str) -> None:
         v = int(float(val))
         self.speed_lbl.config(text=tr(self.engine.config.language, "speed", v=v))
-        self.engine.update_config(speed=v)
+        self.engine.update_config(persist=False, speed=v)
+        self._schedule_save()
+
+    def _schedule_save(self) -> None:
+        """Slider drags fire many events per second: write config.json once they settle."""
+        if self._save_job is not None:
+            self.root.after_cancel(self._save_job)
+        self._save_job = self.root.after(500, self._flush_save)
+
+    def _flush_save(self) -> None:
+        self._save_job = None
+        self.engine.save_now()
 
     def _on_power_rule_change(self, _event=None) -> None:
         lang = self.engine.config.language
@@ -558,11 +629,22 @@ class LampFlowApp:
         )
 
     def _on_test_display_off(self) -> None:
+        if str(self.test_btn["state"]) == "disabled":
+            return
+        self.test_btn.config(state="disabled", text=tr(self.engine.config.language, "btn_testing"))
         self.engine.simulate_display_off(3.0)
+        self.root.after(3100, self._end_test_display_off)
+
+    def _end_test_display_off(self) -> None:
+        self.test_btn.config(state="normal", text=tr(self.engine.config.language, "btn_test"))
 
     def _on_autostart_toggle(self) -> None:
         enabled = self.autostart_var.get()
-        set_autostart(enabled)
+        if not set_autostart(enabled):
+            lang = self.engine.config.language
+            self.autostart_var.set(is_autostart_enabled())
+            messagebox.showerror(tr(lang, "err_autostart_title"), tr(lang, "err_autostart"), parent=self.root)
+            return
         self.engine.update_config(autostart=enabled)
 
     def _on_sys_opt_change(self) -> None:
@@ -583,6 +665,9 @@ class LampFlowApp:
             self.quit_app()
 
     def quit_app(self) -> None:
+        if self._save_job is not None:
+            self.root.after_cancel(self._save_job)
+            self._flush_save()
         self.tray.stop()
         self.engine.stop(turn_off=False)
         self.root.destroy()

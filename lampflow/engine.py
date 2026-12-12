@@ -7,7 +7,7 @@ from typing import Callable, List, Optional, Tuple
 
 _winmm = ctypes.windll.winmm
 
-from .config import AppConfig, load_config, save_config
+from .config import AppConfig, load_config, log_error, save_config
 from .effects import EffectRenderer, RGB, hex_to_rgb, scale_rgb
 from .hid_lamparray import HidLampArrayDevice, LampArrayInfo, discover_lamparray_devices
 from .i18n import tr
@@ -131,7 +131,8 @@ class LampFlowEngine:
         self._notify_status()
         return [d.info for d in self._devices]
 
-    def update_config(self, **kwargs) -> None:
+    def update_config(self, persist: bool = True, **kwargs) -> None:
+        """Apply config changes live; `persist=False` skips the disk write (see save_now)."""
         with self._lock:
             for k, v in kwargs.items():
                 if hasattr(self.config, k):
@@ -139,8 +140,13 @@ class LampFlowEngine:
             self._dirty = True
             self._wake.set()
             self._last_uniform_sent = None
-            save_config(self.config)
+            if persist:
+                save_config(self.config)
         self._notify_status()
+
+    def save_now(self) -> None:
+        with self._lock:
+            save_config(self.config)
 
     def toggle_master(self) -> bool:
         with self._lock:
@@ -263,7 +269,16 @@ class LampFlowEngine:
         last_preview_t = 0.0
         _winmm.timeBeginPeriod(1)
         try:
-            self._run_loop_body(t0, last_preview_t)
+            while self._running:
+                try:
+                    self._run_loop_body(t0, last_preview_t)
+                except Exception:
+                    # Never let one bad frame kill the render thread (LEDs would freeze).
+                    log_error("render loop")
+                    with self._lock:
+                        self._dirty = True
+                        self._last_uniform_sent = None
+                    time.sleep(0.5)
         finally:
             _winmm.timeEndPeriod(1)
 

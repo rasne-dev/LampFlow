@@ -1,6 +1,8 @@
 import json
 import os
 import sys
+import time
+import traceback
 import winreg
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
@@ -11,6 +13,7 @@ from .i18n import detect_default_lang
 APP_NAME = "LampFlow"
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "config.json"
+ERROR_LOG_FILE = CONFIG_DIR / "error.log"
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -41,23 +44,56 @@ class AppConfig:
     disabled_devices: List[str] = field(default_factory=list)
 
 
+def _same_type(default, value) -> bool:
+    """True if a loaded JSON value matches the type of the field's default value."""
+    if isinstance(default, bool):
+        return isinstance(value, bool)
+    if isinstance(default, int):
+        return isinstance(value, int) and not isinstance(value, bool)
+    if isinstance(default, list):
+        return isinstance(value, list) and all(isinstance(x, str) for x in value)
+    return isinstance(value, type(default))
+
+
 def load_config() -> AppConfig:
+    cfg = AppConfig()
     try:
         if CONFIG_FILE.exists():
             data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            cfg = AppConfig()
-            for k, v in data.items():
-                if hasattr(cfg, k):
-                    setattr(cfg, k, v)
-            return cfg
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    # Ignore unknown keys and values of the wrong type (hand-edited or
+                    # corrupted file) so they cannot crash the render loop later.
+                    if hasattr(cfg, k) and _same_type(getattr(cfg, k), v):
+                        setattr(cfg, k, v)
+    except Exception:
+        log_error("load_config")
+    cfg.brightness = max(5, min(100, cfg.brightness))
+    cfg.speed = max(1, min(100, cfg.speed))
+    cfg.on_display_off_dim = max(1, min(100, cfg.on_display_off_dim))
+    return cfg
+
+
+def save_config(cfg: AppConfig) -> bool:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
+        return True
+    except OSError:
+        log_error("save_config")
+        return False
+
+
+def log_error(context: str) -> None:
+    """Append the current exception's traceback to %APPDATA%\\LampFlow\\error.log (best effort)."""
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        if ERROR_LOG_FILE.exists() and ERROR_LOG_FILE.stat().st_size > 256 * 1024:
+            ERROR_LOG_FILE.unlink()
+        with ERROR_LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {context}\n{traceback.format_exc()}\n")
     except Exception:
         pass
-    return AppConfig()
-
-
-def save_config(cfg: AppConfig) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
 
 
 def get_launch_command() -> str:

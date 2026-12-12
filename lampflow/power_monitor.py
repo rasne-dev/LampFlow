@@ -5,8 +5,11 @@ from ctypes import wintypes
 import threading
 from typing import Callable, Optional
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+# Private DLL instances: argtypes are stored per function object, and the shared
+# ctypes.windll.user32 is also configured by another module with its own WNDCLASSEXW
+# type, which made RegisterClassExW fail here with ArgumentError.
+user32 = ctypes.WinDLL("user32")
+kernel32 = ctypes.WinDLL("kernel32")
 wtsapi32 = ctypes.windll.wtsapi32
 
 WM_DESTROY = 0x0002
