@@ -7,7 +7,9 @@ from typing import Callable, List, Optional, Tuple
 
 _winmm = ctypes.windll.winmm
 
-from .config import AppConfig, load_config, log_error, save_config
+from .config import (
+    PROFILE_FIELDS, PROFILE_NAME_MAX, AppConfig, load_config, log_error, sanitize_profile, save_config,
+)
 from .effects import EffectRenderer, RGB, hex_to_rgb, scale_rgb
 from .hid_lamparray import HidLampArrayDevice, LampArrayInfo, discover_lamparray_devices
 from .i18n import tr
@@ -17,8 +19,13 @@ from .power_monitor import PowerMonitor
 UNIFORM_KEEPALIVE_S = 1.0
 
 
-def device_key(info: LampArrayInfo) -> str:
+def legacy_device_key(info: LampArrayInfo) -> str:
+    """Key format used up to v1.0.3: identical models shared one key."""
     return f"{info.vendor_id:04X}:{info.product_id:04X}:{info.product}"
+
+
+def device_key(info: LampArrayInfo) -> str:
+    return f"{legacy_device_key(info)}:{info.uid}" if info.uid else legacy_device_key(info)
 
 
 class LampFlowEngine:
@@ -102,6 +109,8 @@ class LampFlowEngine:
         self._thread.start()
 
     def stop(self, turn_off: bool = False) -> None:
+        """Stop rendering. Unless `turn_off`, the LEDs are handed back to the device
+        (autonomous mode / Windows Dynamic Lighting) instead of freezing on the last frame."""
         self._running = False
         self._power_monitor.stop()
         if self._thread and self._thread.is_alive():
@@ -110,12 +119,27 @@ class LampFlowEngine:
             for dev in self._devices:
                 if turn_off and dev.is_open:
                     dev.set_all_color(0, 0, 0, 255)
-                dev.close(restore_autonomous=False)
+                dev.close(restore_autonomous=not turn_off)
             self._devices.clear()
+
+    def _migrate_disabled_keys_unlocked(self, infos: List[LampArrayInfo]) -> None:
+        """Convert pre-v1.0.4 device keys to the per-device format, keeping the old
+        behavior (all devices of that model stay disabled)."""
+        disabled = list(self.config.disabled_devices)
+        legacy_hits = {legacy_device_key(i) for i in infos if legacy_device_key(i) in disabled}
+        if not legacy_hits:
+            return
+        for info in infos:
+            new_key = device_key(info)
+            if legacy_device_key(info) in legacy_hits and new_key not in disabled:
+                disabled.append(new_key)
+        self.config.disabled_devices = [k for k in disabled if k not in legacy_hits]
+        save_config(self.config)
 
     def rescan_devices(self) -> List[LampArrayInfo]:
         infos = discover_lamparray_devices()
         with self._lock:
+            self._migrate_disabled_keys_unlocked(infos)
             for dev in self._devices:
                 dev.close(restore_autonomous=False)
             self._devices = []
@@ -147,6 +171,38 @@ class LampFlowEngine:
     def save_now(self) -> None:
         with self._lock:
             save_config(self.config)
+
+    # --- Color profiles -------------------------------------------------
+    def profile_names(self) -> List[str]:
+        with self._lock:
+            return sorted(self.config.profiles, key=str.casefold)
+
+    def save_profile(self, name: str) -> str:
+        """Store the current lighting settings under `name`; returns the stored name."""
+        name = name.strip()[:PROFILE_NAME_MAX]
+        if not name:
+            raise ValueError("empty profile name")
+        with self._lock:
+            profiles = dict(self.config.profiles)
+            profiles[name] = {k: getattr(self.config, k) for k in PROFILE_FIELDS}
+            self.config.profiles = profiles
+            save_config(self.config)
+        return name
+
+    def apply_profile(self, name: str) -> bool:
+        with self._lock:
+            prof = sanitize_profile(self.config.profiles.get(name))
+        if not prof:
+            return False
+        self.update_config(master_on=True, **prof)
+        return True
+
+    def delete_profile(self, name: str) -> None:
+        with self._lock:
+            profiles = dict(self.config.profiles)
+            if profiles.pop(name, None) is not None:
+                self.config.profiles = profiles
+                save_config(self.config)
 
     def toggle_master(self) -> bool:
         with self._lock:
@@ -312,7 +368,10 @@ class LampFlowEngine:
             primary = hex_to_rgb(cfg.primary_color)
             secondary = hex_to_rgb(cfg.secondary_color)
             preview_colors: List[RGB] = []
-            frame_dt = 1.0 / fps
+            # Never update faster than the slowest active device accepts (LampArray
+            # MinUpdateInterval); flooding it made fades stutter on some controllers.
+            min_dev_dt = max((d.info.min_update_interval_us for d in devices), default=0) / 1_000_000
+            frame_dt = max(1.0 / fps, min(min_dev_dt, 0.1))
 
             # Re-send static colors periodically so that Windows Dynamic Lighting or the
             # device firmware cannot silently take the LEDs back (e.g. after display off).

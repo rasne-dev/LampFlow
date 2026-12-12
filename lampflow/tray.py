@@ -20,6 +20,8 @@ WM_DESTROY = 0x0002
 WM_COMMAND = 0x0111
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
+# Broadcast by a second LampFlow launch (see main.py) to bring this instance's window up
+SHOW_WINDOW_MESSAGE_NAME = "LampFlow_ShowExistingWindow"
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
@@ -195,6 +197,7 @@ class TrayIcon:
         self._nid: Optional[NOTIFYICONDATAW] = None
         # Explorer broadcasts this when the taskbar is (re)created, e.g. after explorer.exe restarts.
         self._taskbar_created_msg = user32.RegisterWindowMessageW("TaskbarCreated")
+        self._show_window_msg = user32.RegisterWindowMessageW(SHOW_WINDOW_MESSAGE_NAME)
         self._wndproc_ref: Optional[WNDPROC] = None
         self._thread: Optional[threading.Thread] = None
         self._running = False
@@ -248,6 +251,9 @@ class TrayIcon:
     def _wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         if self._taskbar_created_msg and msg == self._taskbar_created_msg:
             self._add_icon()
+            return 0
+        if self._show_window_msg and msg == self._show_window_msg:
+            self._on_open()
             return 0
         if msg == WM_TRAYICON:
             if lparam in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):

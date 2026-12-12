@@ -177,9 +177,10 @@ class EffectRenderer:
         if effect == "static":
             return scale_rgb(primary, brightness)
         if effect == "breathing":
-            # Perceptually smooth breathing curve (gamma-shaped sine^2)
+            # Smooth breathing curve. The floor stays above the darkest levels, where
+            # 8-bit color steps are large and the fade looked choppy / "frozen".
             raw = 0.5 - 0.5 * math.cos(t * spd * 1.55)
-            wave = 0.04 + 0.96 * (raw ** 1.8)
+            wave = 0.12 + 0.88 * (raw ** 1.5)
             return scale_rgb(primary, brightness * wave)
         if effect == "spectrum":
             hue = (t * spd * 0.08) % 1.0

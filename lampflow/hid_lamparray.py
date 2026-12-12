@@ -7,6 +7,7 @@ USB HID LampArray (Windows Dynamic Lighting compatible) RGB controller.
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import hashlib
 import struct
 import threading
 from typing import List, Optional, Tuple
@@ -103,6 +104,7 @@ hid.HidD_GetHidGuid.argtypes = [ctypes.POINTER(GUID)]
 hid.HidD_GetAttributes.argtypes = [ctypes.c_void_p, ctypes.POINTER(HIDD_ATTRIBUTES)]
 hid.HidD_GetProductString.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
 hid.HidD_GetManufacturerString.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
+hid.HidD_GetSerialNumberString.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
 hid.HidD_GetPreparsedData.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
 hid.HidD_FreePreparsedData.argtypes = [ctypes.c_void_p]
 hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(HIDP_CAPS)]
@@ -120,6 +122,10 @@ class LampArrayInfo:
     feature_report_len: int
     lamp_count: int
     min_update_interval_us: int
+    serial: str = ""
+    # Stable per-device id: the serial number, or a hash of the device path when the
+    # serial is missing or shared by several identical devices (see discover_*).
+    uid: str = ""
 
 
 class HidLampArrayDevice:
@@ -285,8 +291,11 @@ def discover_lamparray_devices() -> List[LampArrayInfo]:
 
                     m_buf = ctypes.create_unicode_buffer(128)
                     p_buf = ctypes.create_unicode_buffer(128)
+                    s_buf = ctypes.create_unicode_buffer(128)
                     hid.HidD_GetManufacturerString(h, m_buf, 256)
                     hid.HidD_GetProductString(h, p_buf, 256)
+                    if not hid.HidD_GetSerialNumberString(h, s_buf, 256):
+                        s_buf.value = ""
 
                     lamp_count = 0
                     min_interval = 33000
@@ -316,6 +325,7 @@ def discover_lamparray_devices() -> List[LampArrayInfo]:
                                 feature_report_len=caps.FeatureReportByteLength,
                                 lamp_count=lamp_count,
                                 min_update_interval_us=min_interval,
+                                serial=s_buf.value.strip(),
                             )
                         )
                 finally:
@@ -325,4 +335,19 @@ def discover_lamparray_devices() -> List[LampArrayInfo]:
     finally:
         setupapi.SetupDiDestroyDeviceInfoList(dev_info)
 
+    _assign_uids(devices)
     return devices
+
+
+def _assign_uids(devices: List[LampArrayInfo]) -> None:
+    """Give every device an id that stays unique even for two identical models."""
+    seen = {}
+    for d in devices:
+        if d.serial:
+            k = (d.vendor_id, d.product_id, d.serial)
+            seen[k] = seen.get(k, 0) + 1
+    for d in devices:
+        if d.serial and seen.get((d.vendor_id, d.product_id, d.serial)) == 1:
+            d.uid = d.serial
+        else:
+            d.uid = "p" + hashlib.sha1(d.path.lower().encode("utf-8")).hexdigest()[:10]

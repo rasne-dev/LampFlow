@@ -6,7 +6,7 @@ import traceback
 import winreg
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List
 
 from .i18n import detect_default_lang
 
@@ -14,6 +14,12 @@ APP_NAME = "LampFlow"
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "config.json"
 ERROR_LOG_FILE = CONFIG_DIR / "error.log"
+BACKUP_FILE = CONFIG_DIR / "config.json.bak"
+TEMP_FILE = CONFIG_DIR / "config.json.tmp"
+
+# Lighting settings stored in a user color profile
+PROFILE_FIELDS = ("effect", "primary_color", "secondary_color", "brightness", "speed")
+PROFILE_NAME_MAX = 32
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -43,6 +49,9 @@ class AppConfig:
     # Per-device selection (keys of disabled LampArray devices)
     disabled_devices: List[str] = field(default_factory=list)
 
+    # Saved color profiles: name -> {field: value} for PROFILE_FIELDS
+    profiles: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
 
 def _same_type(default, value) -> bool:
     """True if a loaded JSON value matches the type of the field's default value."""
@@ -52,22 +61,56 @@ def _same_type(default, value) -> bool:
         return isinstance(value, int) and not isinstance(value, bool)
     if isinstance(default, list):
         return isinstance(value, list) and all(isinstance(x, str) for x in value)
+    if isinstance(default, dict):
+        return isinstance(value, dict)
     return isinstance(value, type(default))
+
+
+def sanitize_profile(data: Any) -> Dict[str, Any]:
+    """Keep only known profile fields with the right types; {} if nothing usable."""
+    if not isinstance(data, dict):
+        return {}
+    defaults = AppConfig()
+    out: Dict[str, Any] = {}
+    for k in PROFILE_FIELDS:
+        if k in data and _same_type(getattr(defaults, k), data[k]):
+            out[k] = data[k]
+    if "brightness" in out:
+        out["brightness"] = max(5, min(100, out["brightness"]))
+    if "speed" in out:
+        out["speed"] = max(1, min(100, out["speed"]))
+    return out
+
+
+def _read_config_file(path: Path) -> Dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name}: top-level JSON is not an object")
+    return data
 
 
 def load_config() -> AppConfig:
     cfg = AppConfig()
-    try:
-        if CONFIG_FILE.exists():
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                for k, v in data.items():
-                    # Ignore unknown keys and values of the wrong type (hand-edited or
-                    # corrupted file) so they cannot crash the render loop later.
-                    if hasattr(cfg, k) and _same_type(getattr(cfg, k), v):
-                        setattr(cfg, k, v)
-    except Exception:
-        log_error("load_config")
+    data: Dict[str, Any] = {}
+    # Fall back to the backup if the main file is missing or damaged (e.g. the PC
+    # lost power while it was being written), so the last settings are not lost.
+    for path in (CONFIG_FILE, BACKUP_FILE):
+        try:
+            if path.exists():
+                data = _read_config_file(path)
+                break
+        except Exception:
+            log_error(f"load_config ({path.name})")
+    for k, v in data.items():
+        # Ignore unknown keys and values of the wrong type (hand-edited or
+        # corrupted file) so they cannot crash the render loop later.
+        if hasattr(cfg, k) and _same_type(getattr(cfg, k), v):
+            setattr(cfg, k, v)
+    cfg.profiles = {
+        str(name)[:PROFILE_NAME_MAX]: prof
+        for name, prof in ((n, sanitize_profile(p)) for n, p in cfg.profiles.items())
+        if prof and str(name).strip()
+    }
     cfg.brightness = max(5, min(100, cfg.brightness))
     cfg.speed = max(1, min(100, cfg.speed))
     cfg.on_display_off_dim = max(1, min(100, cfg.on_display_off_dim))
@@ -77,7 +120,12 @@ def load_config() -> AppConfig:
 def save_config(cfg: AppConfig) -> bool:
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
+        # Atomic write: a crash or power loss mid-write can no longer leave a
+        # truncated config.json behind. The previous good file is kept as .bak.
+        TEMP_FILE.write_text(json.dumps(asdict(cfg), indent=2, ensure_ascii=False), encoding="utf-8")
+        if CONFIG_FILE.exists():
+            os.replace(CONFIG_FILE, BACKUP_FILE)
+        os.replace(TEMP_FILE, CONFIG_FILE)
         return True
     except OSError:
         log_error("save_config")

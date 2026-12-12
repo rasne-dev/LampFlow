@@ -18,8 +18,8 @@
 - `lampflow/color_picker.py` — Dark-mode 2D HSV + Hue + RGB + HEX custom color picker dialog.
 - `lampflow/i18n.py` — Bilingual TR/EN localization strings and Windows locale detection.
 - `lampflow/power_monitor.py` — Hidden Win32 window listening to `GUID_CONSOLE_DISPLAY_STATE`, `PBT_APMSUSPEND`/`RESUME`, and `WM_WTSSESSION_CHANGE` (lock/unlock + fast user switching).
-- `lampflow/engine.py` — Background render loop, device reconnect, power rule resolution.
-- `lampflow/config.py` — `%APPDATA%\LampFlow\config.json` persistence (type-validated on load), `error.log` for swallowed exceptions, & `HKCU\...\Run` autostart (supports both source and frozen `.exe`).
+- `lampflow/engine.py` — Background render loop, device reconnect, power rule resolution. Device keys are `VID:PID:product:uid` (uid = unique serial or device-path hash); legacy `VID:PID:product` keys are migrated on rescan.
+- `lampflow/config.py` — `%APPDATA%\LampFlow\config.json` persistence (type-validated on load, atomic write + `config.json.bak` fallback, color `profiles`), `error.log` for swallowed exceptions, & `HKCU\...\Run` autostart (supports both source and frozen `.exe`).
 - `lampflow/tray.py` — Win32 `Shell_NotifyIconW` tray icon & context menu.
 - `lampflow/ui.py` — Dark-mode `tkinter` UI with native Windows 11 dark titlebar (`dwmapi`).
 - `release.bat` — Persistent release build script (supports `--dry-run`, version sync, PyInstaller build, artifact check).

@@ -4,12 +4,12 @@ import ctypes
 import getpass
 import tkinter as tk
 from tkinter import messagebox, ttk
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from .color_picker import open_color_picker
 from .config import is_autostart_enabled, set_autostart
 from .effects import EFFECTS, RGB, hex_to_rgb, rgb_to_hex
-from .engine import LampFlowEngine, device_key
+from .engine import LampFlowEngine, device_key, legacy_device_key
 from .i18n import display_off_options, lock_options, sleep_options, tr
 from .tray import TrayIcon
 
@@ -68,9 +68,14 @@ class LampFlowApp:
         self.root.configure(bg=BG)
         _enable_dark_titlebar(self.root)
 
+        # Engine/power threads only hand over data here; the Tk main thread picks it up in
+        # _poll_engine. Calling root.after() from those threads blocks them until the UI
+        # thread is free, which froze the LED animation while the window was busy.
+        self._pending_status: Optional[str] = None
+        self._pending_preview: Optional[List[RGB]] = None
         self.engine = LampFlowEngine(
-            on_status=lambda s: self.root.after(0, self._update_status, s),
-            on_preview=lambda cols: self.root.after(0, self._update_preview, cols),
+            on_status=lambda s: setattr(self, "_pending_status", s),
+            on_preview=lambda cols: setattr(self, "_pending_preview", cols),
         )
         self.tray = TrayIcon(
             on_open=lambda: self.root.after(0, self.show_window),
@@ -92,6 +97,8 @@ class LampFlowApp:
         self._build_ui()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        # Windows sign-out / shutdown: make sure a pending slider change is on disk.
+        self.root.protocol("WM_SAVE_YOURSELF", self._flush_pending_save)
 
         self.engine.start()
         self.tray.start()
@@ -99,6 +106,16 @@ class LampFlowApp:
 
         if start_minimized or self.engine.config.start_minimized:
             self.root.withdraw()
+        self._poll_engine()
+
+    def _poll_engine(self) -> None:
+        status, self._pending_status = self._pending_status, None
+        if status is not None:
+            self._update_status(status)
+        preview, self._pending_preview = self._pending_preview, None
+        if preview is not None:
+            self._update_preview(preview)
+        self.root.after(50, self._poll_engine)
 
     def _setup_styles(self) -> None:
         style = ttk.Style()
@@ -314,6 +331,53 @@ class LampFlowApp:
         ).pack(fill="x", pady=(3, 0))
 
         # --- POWER & DISPLAY RULES ---
+        # --- COLOR PROFILES ---
+        prof_card = self._make_section(outer, "sec_profiles")
+        prof_body = tk.Frame(prof_card, bg=SURFACE)
+        prof_body.pack(fill="x", padx=14, pady=(0, 12))
+        prof_body.columnconfigure(1, weight=1)
+
+        self.lbl_profile = tk.Label(prof_body, text="", font=("Segoe UI", 9), bg=SURFACE, fg=TEXT)
+        self.lbl_profile.grid(row=0, column=0, sticky="w", pady=4, padx=(0, 12))
+        self.profile_var = tk.StringVar()
+        self.profile_cb = ttk.Combobox(prof_body, textvariable=self.profile_var, state="readonly")
+        self.profile_cb.grid(row=0, column=1, sticky="ew", pady=4)
+        self.profile_cb.bind("<<ComboboxSelected>>", self._on_profile_selected)
+        self.profile_del_btn = tk.Button(
+            prof_body, text="Sil", font=("Segoe UI", 9),
+            bg=SURFACE_ALT, fg=TEXT, activebackground=BORDER, activeforeground=TEXT,
+            disabledforeground=TEXT_MUTED, bd=0, padx=12, pady=5, cursor="hand2",
+            command=self._on_profile_delete
+        )
+        self.profile_del_btn.grid(row=0, column=2, sticky="w", padx=(8, 0), pady=4)
+
+        self.lbl_profile_new = tk.Label(prof_body, text="", font=("Segoe UI", 9), bg=SURFACE, fg=TEXT)
+        self.lbl_profile_new.grid(row=1, column=0, sticky="w", pady=4, padx=(0, 12))
+        self.profile_name_var = tk.StringVar()
+        self.profile_entry = tk.Entry(
+            prof_body, textvariable=self.profile_name_var, font=("Segoe UI", 9),
+            bg=SURFACE_ALT, fg=TEXT, insertbackground=TEXT, relief="flat",
+            highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT
+        )
+        self.profile_entry.grid(row=1, column=1, sticky="ew", pady=4, ipady=4)
+        self.profile_entry.bind("<Return>", lambda _e: self._on_profile_save())
+        self.profile_save_btn = tk.Button(
+            prof_body, text="Kaydet", font=("Segoe UI Semibold", 9),
+            bg=SURFACE_ALT, fg=ACCENT, activebackground=BORDER, activeforeground=ACCENT,
+            disabledforeground=TEXT_MUTED, bd=0, padx=12, pady=5, cursor="hand2",
+            command=self._on_profile_save
+        )
+        self.profile_save_btn.grid(row=1, column=2, padx=(8, 0), pady=4)
+        self.profile_name_var.trace_add("write", lambda *_: self._update_profile_buttons())
+
+        self.profile_msg = tk.Label(
+            prof_body, text="", font=("Segoe UI", 8), bg=SURFACE, fg=TEXT_MUTED,
+            anchor="w", justify="left"
+        )
+        self.profile_msg.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        self.profile_msg.bind("<Configure>", lambda e: e.widget.config(wraplength=max(120, e.width - 4)))
+        self._profile_msg_key: Optional[tuple] = None
+
         pwr_card = self._make_section(outer, "sec_power")
         pwr_body = tk.Frame(pwr_card, bg=SURFACE)
         pwr_body.pack(fill="x", padx=14, pady=(0, 12))
@@ -494,6 +558,13 @@ class LampFlowApp:
         self.sleep_var.set(dict(s_opts).get(cfg.on_sleep, s_opts[0][1]))
         self.lock_var.set(dict(l_opts).get(cfg.on_lock, l_opts[0][1]))
 
+        # Color profiles
+        self.lbl_profile.config(text=tr(lang, "lbl_profile"))
+        self.lbl_profile_new.config(text=tr(lang, "lbl_profile_new"))
+        self.profile_save_btn.config(text=tr(lang, "btn_profile_save"))
+        self.profile_del_btn.config(text=tr(lang, "btn_profile_delete"))
+        self._refresh_profiles()
+
         # System options
         self.user_info_lbl.config(text=tr(lang, "active_user", user=getpass.getuser()))
         self.cb_autostart.config(text=tr(lang, "opt_autostart"))
@@ -521,6 +592,10 @@ class LampFlowApp:
             ).pack(fill="x", pady=2)
             return
 
+        model_counts: Dict[str, int] = {}
+        for info in devs:
+            model_counts[legacy_device_key(info)] = model_counts.get(legacy_device_key(info), 0) + 1
+
         for info in devs:
             key = device_key(info)
             enabled = self.engine.is_device_enabled(key)
@@ -543,6 +618,9 @@ class LampFlowApp:
             cb.pack(side="left", padx=(8, 6), pady=5)
 
             meta = f"{info.manufacturer} • {info.lamp_count} LED • {info.vendor_id:04X}:{info.product_id:04X}"
+            if model_counts[legacy_device_key(info)] > 1:
+                # Same model twice: show the serial (or a short id) so the rows can be told apart
+                meta += f" • #{info.serial or info.uid[-6:]}"
             tk.Label(
                 row, text=meta, font=("Segoe UI", 8),
                 bg=SURFACE_ALT, fg=TEXT_MUTED
@@ -628,6 +706,70 @@ class LampFlowApp:
             on_lock=lock_inv.get(self.lock_var.get(), "keep"),
         )
 
+    # --- Color profiles -------------------------------------------------
+    def _refresh_profiles(self, select: Optional[str] = None) -> None:
+        names = self.engine.profile_names()
+        lang = self.engine.config.language
+        if names:
+            current = select if select in names else self.profile_var.get()
+            self.profile_cb.config(values=names, state="readonly")
+            self.profile_var.set(current if current in names else "")
+        else:
+            self.profile_cb.config(values=[], state="disabled")
+            self.profile_var.set(tr(lang, "profiles_empty"))
+        self._update_profile_buttons()
+        if self._profile_msg_key is None:
+            self.profile_msg.config(text=tr(lang, "profile_hint"))
+        else:
+            key, name = self._profile_msg_key
+            self.profile_msg.config(text=tr(lang, key, name=name))
+
+    def _update_profile_buttons(self) -> None:
+        has_name = bool(self.profile_name_var.get().strip())
+        self.profile_save_btn.config(state="normal" if has_name else "disabled")
+        selected = self.profile_var.get() in self.engine.profile_names()
+        self.profile_del_btn.config(state="normal" if selected else "disabled")
+
+    def _show_profile_msg(self, key: str, name: str) -> None:
+        self._profile_msg_key = (key, name)
+        self.profile_msg.config(text=tr(self.engine.config.language, key, name=name))
+
+    def _on_profile_selected(self, _event=None) -> None:
+        name = self.profile_var.get()
+        if self.engine.apply_profile(name):
+            self._refresh_ui_from_config()
+            self._show_profile_msg("profile_applied", name)
+        self._update_profile_buttons()
+
+    def _on_profile_save(self) -> None:
+        name = self.profile_name_var.get().strip()
+        if not name:
+            self.profile_entry.focus_set()
+            return
+        lang = self.engine.config.language
+        if name in self.engine.profile_names() and not messagebox.askyesno(
+            tr(lang, "profile_overwrite_title"), tr(lang, "profile_overwrite", name=name), parent=self.root
+        ):
+            return
+        stored = self.engine.save_profile(name)
+        self.profile_name_var.set("")
+        self._refresh_profiles(select=stored)
+        self._show_profile_msg("profile_saved", stored)
+
+    def _on_profile_delete(self) -> None:
+        name = self.profile_var.get()
+        if name not in self.engine.profile_names():
+            return
+        lang = self.engine.config.language
+        if not messagebox.askyesno(
+            tr(lang, "profile_delete_title"), tr(lang, "profile_delete", name=name), parent=self.root
+        ):
+            return
+        self.engine.delete_profile(name)
+        self.profile_var.set("")
+        self._refresh_profiles()
+        self._show_profile_msg("profile_deleted", name)
+
     def _on_test_display_off(self) -> None:
         if str(self.test_btn["state"]) == "disabled":
             return
@@ -664,10 +806,13 @@ class LampFlowApp:
         else:
             self.quit_app()
 
-    def quit_app(self) -> None:
+    def _flush_pending_save(self) -> None:
         if self._save_job is not None:
             self.root.after_cancel(self._save_job)
             self._flush_save()
+
+    def quit_app(self) -> None:
+        self._flush_pending_save()
         self.tray.stop()
         self.engine.stop(turn_off=False)
         self.root.destroy()
