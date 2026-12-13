@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import hashlib
 import struct
 import threading
+import time
 from typing import List, Optional, Tuple
 
 setupapi = ctypes.windll.setupapi
@@ -32,6 +33,13 @@ REPORT_ID_ATTRIBUTES = 1
 REPORT_ID_MULTI_UPDATE = 4
 REPORT_ID_RANGE_UPDATE = 5
 REPORT_ID_CONTROL = 6
+
+# Errors meaning the device is really gone: drop the handle at once, no retry.
+ERROR_FILE_NOT_FOUND = 2
+ERROR_INVALID_HANDLE = 6
+ERROR_DEVICE_NOT_CONNECTED = 1167
+DEVICE_GONE_ERRORS = (ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_DEVICE_NOT_CONNECTED)
+SEND_RETRY_DELAY_S = 0.003
 
 
 class GUID(ctypes.Structure):
@@ -133,6 +141,8 @@ class HidLampArrayDevice:
         self.info = info
         self._handle: Optional[int] = None
         self._lock = threading.Lock()
+        self.last_error = 0  # Win32 error of the last failed open / feature report (diagnostics)
+        self.recovered_sends = 0  # feature reports that succeeded on the retry (diagnostics)
         self._buf = (ctypes.c_ubyte * max(info.feature_report_len, 51))()
 
     @property
@@ -153,6 +163,7 @@ class HidLampArrayDevice:
                 None,
             )
             if h == INVALID_HANDLE_VALUE:
+                self.last_error = kernel32.GetLastError()
                 self._handle = None
                 return False
             self._handle = h
@@ -176,6 +187,16 @@ class HidLampArrayDevice:
         ctypes.memmove(self._buf, payload, n)
         ok = hid.HidD_SetFeature(self._handle, self._buf, flen)
         if not ok:
+            self.last_error = kernel32.GetLastError()
+            # A single failed report is often transient (e.g. Windows Dynamic Lighting
+            # writing to the same controller). Retry once before dropping the handle,
+            # which would leave the LEDs frozen until the 3 s reconnect.
+            if self.last_error not in DEVICE_GONE_ERRORS:
+                time.sleep(SEND_RETRY_DELAY_S)
+                if hid.HidD_SetFeature(self._handle, self._buf, flen):
+                    self.recovered_sends += 1
+                    return True
+                self.last_error = kernel32.GetLastError()
             kernel32.CloseHandle(self._handle)
             self._handle = None
             return False

@@ -19,6 +19,8 @@ Designed to work cleanly with Windows Dynamic Lighting compatible motherboards a
 - **Per-Windows-User Profiles & Fast User Switching:** Settings (`%APPDATA%\LampFlow\config.json`) and autostart are isolated per Windows user; switching users automatically hands off HID control so each user gets their own lighting profile. Your last settings are restored on every start, and a backup copy (`config.json.bak`) protects them if the PC loses power while saving.
 - **Bilingual UI (EN / TR):** Auto-detects Windows language with an instant `TR / EN` toggle in the header.
 - **System Tray & Autostart:** Minimizes silently to the Windows notification area and can launch automatically at Windows login. Launching LampFlow again brings the running window to the front.
+- **Dynamic Lighting Warning:** If Windows Dynamic Lighting is on (it can take the lights back from LampFlow), a notice with a shortcut to the right Settings page appears.
+- **Diagnostic Log:** Optional `debug.log` (in the settings folder) that records screen/sleep events and device connection problems — handy when reporting an issue.
 - **Clean Exit:** When you exit LampFlow, lighting control is handed back to the device / Windows Dynamic Lighting instead of freezing on the last frame.
 
 ## Supported Hardware

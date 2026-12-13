@@ -19,6 +19,8 @@ Doğrudan **USB HID LampArray (Usage Page `0x59`)** standardı üzerine kurulu, 
 - **Windows Kullanıcısına Özel Profil & Hızlı Kullanıcı Değiştirme:** Ayarlar (`%APPDATA%\LampFlow\config.json`) ve otomatik başlatma her Windows kullanıcısı için ayrı saklanır; kullanıcı değiştirildiğinde HID kontrolü otomatik devredilir. Son ayarların her açılışta geri yüklenir; kayıt sırasında elektrik gitse bile yedek kopya (`config.json.bak`) ayarlarını korur.
 - **Çift Dil Desteği (TR / EN):** Windows dilini otomatik algılar; üst bardan tek tıkla `TR / EN` değiştirilebilir.
 - **Sistem Tepsisi & Otomatik Başlatma:** Pencere kapatıldığında sistem tepsisine gizlenir ve Windows başlangıcında otomatik açılabilir. LampFlow tekrar açılmak istendiğinde çalışan pencere öne gelir.
+- **Dinamik Aydınlatma Uyarısı:** Windows Dinamik Aydınlatma açıksa (ışıkları LampFlow'dan geri alabilir), ilgili Ayarlar sayfasını açan bir uyarı gösterilir.
+- **Tanılama Kaydı:** İsteğe bağlı `debug.log` (ayar klasöründe); ekran/uyku olaylarını ve cihaz bağlantı sorunlarını kaydeder — sorun bildirirken işe yarar.
 - **Temiz Çıkış:** Uygulamadan çıkınca ışıklar son karede donmaz; kontrol cihaza / Windows Dinamik Aydınlatma'ya geri verilir.
 
 ## Desteklenen Donanımlar

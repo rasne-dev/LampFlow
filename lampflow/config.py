@@ -16,6 +16,9 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 ERROR_LOG_FILE = CONFIG_DIR / "error.log"
 BACKUP_FILE = CONFIG_DIR / "config.json.bak"
 TEMP_FILE = CONFIG_DIR / "config.json.tmp"
+DEBUG_LOG_FILE = CONFIG_DIR / "debug.log"
+DEBUG_LOG_MAX = 512 * 1024
+LIGHTING_REG_PATH = r"Software\Microsoft\Lighting"
 
 # Lighting settings stored in a user color profile
 PROFILE_FIELDS = ("effect", "primary_color", "secondary_color", "brightness", "speed")
@@ -45,6 +48,7 @@ class AppConfig:
     minimize_to_tray: bool = True
     start_minimized: bool = False
     autostart: bool = False
+    debug_log: bool = False  # diagnostic log of power events / device I/O (debug.log)
 
     # Per-device selection (keys of disabled LampArray devices)
     disabled_devices: List[str] = field(default_factory=list)
@@ -142,6 +146,45 @@ def log_error(context: str) -> None:
             f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {context}\n{traceback.format_exc()}\n")
     except Exception:
         pass
+
+
+_debug_enabled = False
+
+
+def set_debug_logging(enabled: bool) -> None:
+    global _debug_enabled
+    _debug_enabled = bool(enabled)
+    if enabled:
+        log_debug("diagnostic log enabled")
+
+
+def log_debug(message: str) -> None:
+    """Append one line to %APPDATA%\\LampFlow\\debug.log when diagnostics are on (best effort)."""
+    if not _debug_enabled:
+        return
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        if DEBUG_LOG_FILE.exists() and DEBUG_LOG_FILE.stat().st_size > DEBUG_LOG_MAX:
+            # Keep one previous file so the moments before a problem are not lost
+            os.replace(DEBUG_LOG_FILE, DEBUG_LOG_FILE.with_suffix(".old.log"))
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
+        with DEBUG_LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"[{stamp}] {message}\n")
+    except Exception:
+        pass
+
+
+def is_dynamic_lighting_on() -> bool:
+    """True if Windows 'Use Dynamic Lighting on my devices' is on (HKCU Lighting\\AmbientLightingEnabled).
+
+    Windows then drives the same LampArray devices and can take them back from LampFlow.
+    """
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, LIGHTING_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, "AmbientLightingEnabled")
+            return bool(val)
+    except Exception:
+        return False
 
 
 def get_launch_command() -> str:

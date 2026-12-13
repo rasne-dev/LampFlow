@@ -2,12 +2,14 @@
 
 import ctypes
 import getpass
+import os
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Dict, List, Optional
 
 from .color_picker import open_color_picker
-from .config import is_autostart_enabled, set_autostart
+from .config import CONFIG_DIR, is_autostart_enabled, is_dynamic_lighting_on, set_autostart
 from .effects import EFFECTS, RGB, hex_to_rgb, rgb_to_hex
 from .engine import LampFlowEngine, device_key, legacy_device_key
 from .i18n import display_off_options, lock_options, sleep_options, tr
@@ -28,6 +30,9 @@ DANGER = "#E5484D"
 SUCCESS = "#30A46C"
 TEXT = "#F1F5F9"
 TEXT_MUTED = "#94A3B8"
+WARN = "#F5A524"
+WARN_BG = "#2A2214"
+DL_CHECK_INTERVAL_S = 5.0
 
 PRESET_COLORS = [
     "#00C8FF", "#3B82F6", "#8B5CF6", "#EC4899",
@@ -92,6 +97,8 @@ class LampFlowApp:
         self._preview_rects: List[int] = []
         self._shown_device_keys: List[str] = []
         self._save_job = None  # pending debounced config save (slider drags)
+        self._dl_on = False
+        self._dl_checked_at = 0.0
 
         self._setup_styles()
         self._build_ui()
@@ -115,6 +122,9 @@ class LampFlowApp:
         preview, self._pending_preview = self._pending_preview, None
         if preview is not None:
             self._update_preview(preview)
+        # The user may toggle Dynamic Lighting in Settings while LampFlow is open
+        if time.monotonic() - self._dl_checked_at >= DL_CHECK_INTERVAL_S:
+            self._update_dl_warning()
         self.root.after(50, self._poll_engine)
 
     def _setup_styles(self) -> None:
@@ -229,6 +239,20 @@ class LampFlowApp:
 
         # --- DETECTED DEVICES ---
         dev_card = self._make_section(outer, "sec_devices")
+        # Shown only while Windows Dynamic Lighting can fight LampFlow for the devices
+        self.dl_warn = tk.Frame(dev_card, bg=WARN_BG, highlightbackground=WARN, highlightthickness=1)
+        self.dl_warn_lbl = tk.Label(
+            self.dl_warn, text="", font=("Segoe UI", 9), bg=WARN_BG, fg=TEXT,
+            anchor="w", justify="left"
+        )
+        self.dl_warn_lbl.pack(fill="x", padx=10, pady=(8, 4))
+        self.dl_warn_lbl.bind("<Configure>", lambda e: e.widget.config(wraplength=max(120, e.width - 4)))
+        self.dl_warn_btn = tk.Button(
+            self.dl_warn, text="", font=("Segoe UI Semibold", 9),
+            bg=WARN, fg="#0B0F17", activebackground=WARN, activeforeground="#0B0F17",
+            bd=0, padx=12, pady=5, cursor="hand2", command=self._open_lighting_settings
+        )
+        self.dl_warn_btn.pack(anchor="w", padx=10, pady=(0, 8))
         self.devices_body = tk.Frame(dev_card, bg=SURFACE)
         self.devices_body.pack(fill="x", padx=14, pady=(0, 10))
 
@@ -462,6 +486,20 @@ class LampFlowApp:
         )
         self.cb_start_min.pack(fill="x", anchor="w", pady=2)
 
+        self.debug_var = tk.BooleanVar(value=False)
+        self.cb_debug = tk.Checkbutton(
+            sys_body, text="", variable=self.debug_var, command=self._on_debug_toggle,
+            font=("Segoe UI", 9), bg=SURFACE, fg=TEXT, anchor="w",
+            selectcolor=SURFACE_ALT, activebackground=SURFACE, activeforeground=TEXT, cursor="hand2"
+        )
+        self.cb_debug.pack(fill="x", anchor="w", pady=2)
+        self.open_log_btn = tk.Button(
+            sys_body, text="", font=("Segoe UI", 9),
+            bg=SURFACE_ALT, fg=TEXT, activebackground=BORDER, activeforeground=TEXT,
+            bd=0, padx=12, pady=4, cursor="hand2", command=self._open_log_folder
+        )
+        self.open_log_btn.pack(anchor="w", padx=(24, 0), pady=(2, 4))
+
     def _make_section(self, parent: tk.Widget, title_key: str) -> tk.Frame:
         card = tk.Frame(parent, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1)
         card.pack(fill="x", pady=(0, 10))
@@ -573,6 +611,11 @@ class LampFlowApp:
         self.autostart_var.set(is_autostart_enabled())
         self.tray_close_var.set(cfg.minimize_to_tray)
         self.start_min_var.set(cfg.start_minimized)
+        self.cb_debug.config(text=tr(lang, "opt_debug_log"))
+        self.open_log_btn.config(text=tr(lang, "btn_open_log"))
+        self.debug_var.set(cfg.debug_log)
+        self.dl_warn_lbl.config(text=tr(lang, "dl_warning"))
+        self.dl_warn_btn.config(text=tr(lang, "dl_open_settings"))
         self._rebuild_device_list()
         self.status_var.set(self.engine.get_status_summary())
 
@@ -584,12 +627,15 @@ class LampFlowApp:
         lang = self.engine.config.language
         devs = self.engine.devices
         self._shown_device_keys = [device_key(i) for i in devs]
+        self._update_dl_warning()
         if not devs:
-            tk.Label(
+            empty = tk.Label(
                 self.devices_body,
                 text=tr(lang, "no_devices"),
-                font=("Segoe UI", 9), bg=SURFACE, fg=TEXT_MUTED, anchor="w"
-            ).pack(fill="x", pady=2)
+                font=("Segoe UI", 9), bg=SURFACE, fg=TEXT_MUTED, anchor="w", justify="left"
+            )
+            empty.pack(fill="x", pady=2)
+            empty.bind("<Configure>", lambda e: e.widget.config(wraplength=max(120, e.width - 4)))
             return
 
         model_counts: Dict[str, int] = {}
@@ -625,6 +671,32 @@ class LampFlowApp:
                 row, text=meta, font=("Segoe UI", 8),
                 bg=SURFACE_ALT, fg=TEXT_MUTED
             ).pack(side="right", padx=10, pady=5)
+
+    def _update_dl_warning(self) -> None:
+        self._dl_checked_at = time.monotonic()
+        self._dl_on = is_dynamic_lighting_on()
+        show = self._dl_on and bool(self._shown_device_keys)
+        if show and not self.dl_warn.winfo_manager():
+            self.dl_warn.pack(fill="x", padx=14, pady=(0, 8), before=self.devices_body)
+        elif not show and self.dl_warn.winfo_manager():
+            self.dl_warn.pack_forget()
+
+    def _open_lighting_settings(self) -> None:
+        try:
+            os.startfile("ms-settings:personalization-lighting")
+        except OSError:
+            pass
+        self._dl_checked_at = 0.0  # re-check soon after the user comes back
+
+    def _open_log_folder(self) -> None:
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(CONFIG_DIR))
+        except OSError:
+            pass
+
+    def _on_debug_toggle(self) -> None:
+        self.engine.update_config(debug_log=self.debug_var.get())
 
     def _on_device_toggle(self, key: str, enabled: bool) -> None:
         self.engine.set_device_enabled(key, enabled)

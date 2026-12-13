@@ -4,6 +4,7 @@ import colorsys
 import ctypes
 from ctypes import wintypes
 import math
+import time
 from typing import List, Tuple
 
 RGB = Tuple[int, int, int]
@@ -102,6 +103,8 @@ class ScreenColorSampler:
         self._w = 16
         self._h = 9
         self._smooth: Tuple[float, float, float] = (0.0, 120.0, 255.0)
+        self._target: Tuple[float, float, float] = self._smooth
+        self._last_capture = 0.0
         self._buf = (ctypes.c_ubyte * (self._w * self._h * 4))()
         self._bmi = BITMAPINFO()
         self._bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
@@ -111,12 +114,30 @@ class ScreenColorSampler:
         self._bmi.bmiHeader.biBitCount = 32
         self._bmi.bmiHeader.biCompression = BI_RGB
 
+    # A full-screen capture takes ~20+ ms, longer than one 50 FPS frame: capture at
+    # ~15 Hz and keep easing toward the last captured color on the frames in between.
+    CAPTURE_INTERVAL_S = 0.066
+
     def sample(self) -> RGB:
+        now = time.perf_counter()
+        if now - self._last_capture >= self.CAPTURE_INTERVAL_S:
+            self._last_capture = now
+            target = self._capture()
+            if target is not None:
+                self._target = target
+        alpha = 0.14
+        sr, sg, sb = self._smooth
+        tr, tg, tb = self._target
+        self._smooth = (sr + (tr - sr) * alpha, sg + (tg - sg) * alpha, sb + (tb - sb) * alpha)
+        return (int(self._smooth[0]), int(self._smooth[1]), int(self._smooth[2]))
+
+    def _capture(self):
+        """Average screen color (saturation-boosted), or None if the capture failed."""
         try:
             sw = user32.GetSystemMetrics(SM_CXSCREEN)
             sh = user32.GetSystemMetrics(SM_CYSCREEN)
             if sw <= 0 or sh <= 0:
-                return (int(self._smooth[0]), int(self._smooth[1]), int(self._smooth[2]))
+                return None
 
             hdc_screen = user32.GetDC(0)
             hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
@@ -147,18 +168,9 @@ class ScreenColorSampler:
             s = min(1.0, s * 1.35)
             v = min(1.0, v * 1.15)
             tr, tg, tb = colorsys.hsv_to_rgb(h, s, v)
-            tr, tg, tb = tr * 255.0, tg * 255.0, tb * 255.0
-
-            alpha = 0.14
-            sr, sg, sb = self._smooth
-            self._smooth = (
-                sr + (tr - sr) * alpha,
-                sg + (tg - sg) * alpha,
-                sb + (tb - sb) * alpha,
-            )
-            return (int(self._smooth[0]), int(self._smooth[1]), int(self._smooth[2]))
+            return (tr * 255.0, tg * 255.0, tb * 255.0)
         except Exception:
-            return (int(self._smooth[0]), int(self._smooth[1]), int(self._smooth[2]))
+            return None
 
 
 class EffectRenderer:

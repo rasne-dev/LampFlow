@@ -4,10 +4,20 @@ import locale
 from typing import Dict, List, Tuple
 
 
+LANG_TURKISH = 0x1F
+
+
 def detect_default_lang() -> str:
     try:
-        loc = locale.getlocale()[0] or ""
-        if loc.lower().startswith("tr"):
+        import ctypes
+        # Windows UI language; locale.getlocale() returns names like "Turkish_Türkiye"
+        if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == LANG_TURKISH:
+            return "tr"
+    except Exception:
+        pass
+    try:
+        loc = (locale.getlocale()[0] or "").lower()
+        if loc.startswith("tr") or loc.startswith("turkish"):
             return "tr"
     except Exception:
         pass
@@ -22,7 +32,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "refresh": "Yenile",
         "master_on": "● AÇIK",
         "master_off": "○ KAPALI",
-        "sec_devices": "Desteklenen Cihazlar (HID LampArray)",
+        "sec_devices": "Cihazlar",
         "sec_effects": "Aydınlatma Efektleri",
         "sec_controls": "Renk, Parlaklık ve Hız",
         "sec_power": "Güç ve Ekran Kuralları",
@@ -41,7 +51,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "profile_deleted": "\"{name}\" silindi.",
         "profile_hint": "Efekt, renkler, parlaklık ve hız profil olarak kaydedilir.",
         "sec_system": "Sistem Ayarları",
-        "no_devices": "Desteklenen HID LampArray cihazı bulunamadı. 'Yenile' ile tekrar tarayabilirsin.",
+        "no_devices": "Uyumlu RGB cihazı bulunamadı. Cihazın Windows Ayarlar > Dinamik Aydınlatma'da göründüğünden emin olup 'Yenile'ye bas.",
         "primary_color": "Ana Renk",
         "secondary_color": "İkincil",
         "pick_primary": "Ana Renk Seç",
@@ -56,11 +66,15 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "btn_test": "Test Et (3 sn)",
         "btn_testing": "Test ediliyor...",
         "err_autostart_title": "Otomatik başlatma",
-        "err_autostart": "Otomatik başlatma ayarı değiştirilemedi. Windows kayıt defterine yazma izni engellenmiş olabilir; uygulamayı yeniden başlatıp tekrar deneyin.",
+        "err_autostart": "Otomatik başlatma ayarı değiştirilemedi. Uygulamayı yeniden başlatıp tekrar dene.",
         "active_user": "Aktif Windows Kullanıcısı: {user}  (Ayarlar ve otomatik başlatma bu kullanıcıya özeldir)",
         "opt_autostart": "Windows başlangıcında otomatik başlat",
         "opt_tray_close": "Pencereyi kapatınca sistem tepsisine gizle",
         "opt_start_min": "Küçültülmüş (tepside) başlat",
+        "dl_warning": "Windows Dinamik Aydınlatma açık. Windows ışıkları zaman zaman LampFlow'dan geri alabilir. Işıklar ekran kapanınca sönmüyor ya da efektler takılıyorsa Ayarlar'dan \"Cihazlarımda Dinamik Aydınlatmayı kullan\" seçeneğini kapat.",
+        "dl_open_settings": "Ayarları Aç",
+        "opt_debug_log": "Tanılama kaydı tut (sorun bildirmek için)",
+        "btn_open_log": "Kayıt Klasörünü Aç",
         "tray_open": "LampFlow'u Aç",
         "tray_turn_off": "Işıkları Kapat",
         "tray_turn_on": "Işıkları Aç",
@@ -76,7 +90,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "state_sleep": "Uyku Modu",
         "state_lock": "Kilit Ekranı",
         "state_other_user": "Başka Kullanıcı Aktif",
-        "status_none": "LampArray cihaz bulunamadı",
+        "status_none": "Cihaz bulunamadı",
         "status_all_disabled": "{total} cihaz bulundu (tümü devre dışı) • {state}",
         "status_multi": "{active}/{total} cihaz aktif • {leds} LED • {state}",
         "disp_off": "Işıkları Kapat (Önerilen)",
@@ -114,7 +128,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "refresh": "Refresh",
         "master_on": "● ON",
         "master_off": "○ OFF",
-        "sec_devices": "Supported Devices (HID LampArray)",
+        "sec_devices": "Devices",
         "sec_effects": "Lighting Effects",
         "sec_controls": "Color, Brightness & Speed",
         "sec_power": "Power & Display Rules",
@@ -133,7 +147,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "profile_deleted": "\"{name}\" deleted.",
         "profile_hint": "Effect, colors, brightness and speed are saved in a profile.",
         "sec_system": "System Settings",
-        "no_devices": "No HID LampArray devices found. Click 'Refresh' to scan again.",
+        "no_devices": "No compatible RGB device found. Make sure it shows up in Windows Settings > Dynamic Lighting, then click 'Refresh'.",
         "primary_color": "Primary",
         "secondary_color": "Secondary",
         "pick_primary": "Pick Primary Color",
@@ -148,11 +162,15 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "btn_test": "Test (3s)",
         "btn_testing": "Testing...",
         "err_autostart_title": "Autostart",
-        "err_autostart": "Could not change the autostart setting. Writing to the Windows registry may be blocked; restart the app and try again.",
+        "err_autostart": "Could not change the autostart setting. Restart the app and try again.",
         "active_user": "Active Windows User: {user}  (Settings & autostart are saved per user)",
         "opt_autostart": "Start automatically with Windows",
         "opt_tray_close": "Minimize to system tray on close",
         "opt_start_min": "Start minimized in system tray",
+        "dl_warning": "Windows Dynamic Lighting is on. Windows may take the lights back from LampFlow from time to time. If the lights stay on when the screen turns off or effects stutter, turn off \"Use Dynamic Lighting on my devices\" in Settings.",
+        "dl_open_settings": "Open Settings",
+        "opt_debug_log": "Keep a diagnostic log (for reporting problems)",
+        "btn_open_log": "Open Log Folder",
         "tray_open": "Open LampFlow",
         "tray_turn_off": "Turn Lights Off",
         "tray_turn_on": "Turn Lights On",
@@ -168,7 +186,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "state_sleep": "Sleep",
         "state_lock": "Locked",
         "state_other_user": "Other User Active",
-        "status_none": "No LampArray device found",
+        "status_none": "No device found",
         "status_all_disabled": "{total} device(s) found (all disabled) • {state}",
         "status_multi": "{active}/{total} devices active • {leds} LEDs • {state}",
         "disp_off": "Turn Lights Off (Recommended)",

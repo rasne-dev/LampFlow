@@ -8,15 +8,22 @@ from typing import Callable, List, Optional, Tuple
 _winmm = ctypes.windll.winmm
 
 from .config import (
-    PROFILE_FIELDS, PROFILE_NAME_MAX, AppConfig, load_config, log_error, sanitize_profile, save_config,
+    PROFILE_FIELDS, PROFILE_NAME_MAX, AppConfig, load_config, log_debug, log_error, sanitize_profile,
+    save_config, set_debug_logging,
 )
-from .effects import EffectRenderer, RGB, hex_to_rgb, scale_rgb
+from .effects import EffectRenderer, RGB, hex_to_rgb, lerp_rgb, perceptual_scale, scale_rgb
 from .hid_lamparray import HidLampArrayDevice, LampArrayInfo, discover_lamparray_devices
 from .i18n import tr
 from .power_monitor import PowerMonitor
 
 
 UNIFORM_KEEPALIVE_S = 1.0
+# Config changes worth a line in the diagnostic log (sliders are left out: too chatty)
+LOGGED_CONFIG_KEYS = ("effect", "master_on", "on_display_off", "on_sleep", "on_lock", "debug_log")
+# How often control is re-claimed from Windows Dynamic Lighting / device firmware
+RECLAIM_INTERVAL_S = 1.0
+# Crossfade length when the effect changes or lighting comes back on
+FADE_S = 0.4
 
 
 def legacy_device_key(info: LampArrayInfo) -> str:
@@ -32,6 +39,7 @@ class LampFlowEngine:
     def __init__(self, on_status: Optional[Callable[[str], None]] = None,
                  on_preview: Optional[Callable[[List[RGB]], None]] = None):
         self.config: AppConfig = load_config()
+        set_debug_logging(self.config.debug_log)
         self._on_status = on_status
         self._on_preview = on_preview
 
@@ -52,6 +60,13 @@ class LampFlowEngine:
         self._last_reconnect = 0.0
         self._last_uniform_sent: Optional[RGB] = None
         self._last_uniform_time = 0.0
+        self._last_reclaim = 0.0
+        self._last_scan_summary = ""
+        # Crossfade state: last frame sent, and the frame a running fade started from
+        self._last_frame: List[RGB] = []
+        self._fade_from: Optional[List[RGB]] = None
+        self._fade_start = 0.0
+        self._fx_key: Optional[Tuple[Optional[str], str]] = None
         self._dirty = True
         self._wake.set()
 
@@ -149,6 +164,14 @@ class LampFlowEngine:
                     if device_key(info) in self.config.disabled_devices:
                         dev.set_autonomous_mode(True)
                     self._devices.append(dev)
+                    log_debug(f"device ready: {info.product} ({info.lamp_count} LED, "
+                              f"min interval {info.min_update_interval_us} us)")
+                else:
+                    log_debug(f"device open failed: {info.product} (error {dev.last_error})")
+            summary = f"scan: {len(infos)} found, {len(self._devices)} open"
+            if summary != self._last_scan_summary:  # periodic rescans would repeat it every 3 s
+                self._last_scan_summary = summary
+                log_debug(summary)
             self._dirty = True
             self._wake.set()
             self._last_uniform_sent = None
@@ -157,6 +180,12 @@ class LampFlowEngine:
 
     def update_config(self, persist: bool = True, **kwargs) -> None:
         """Apply config changes live; `persist=False` skips the disk write (see save_now)."""
+        if "debug_log" in kwargs:
+            set_debug_logging(kwargs["debug_log"])
+        changed = {k: v for k, v in kwargs.items()
+                   if k in LOGGED_CONFIG_KEYS and getattr(self.config, k, None) != v}
+        if changed:
+            log_debug(f"settings: {changed}")
         with self._lock:
             for k, v in kwargs.items():
                 if hasattr(self.config, k):
@@ -207,6 +236,7 @@ class LampFlowEngine:
     def toggle_master(self) -> bool:
         with self._lock:
             self.config.master_on = not self.config.master_on
+            log_debug(f"settings: {{'master_on': {self.config.master_on}}}")
             self._dirty = True
             self._wake.set()
             self._last_uniform_sent = None
@@ -252,6 +282,8 @@ class LampFlowEngine:
             self._dirty = True
             self._wake.set()
             self._last_uniform_sent = None
+            mode, dim, _ = self._resolve_override()
+            log_debug(f"power event: {event} -> {mode or ('dim' if dim < 1.0 else 'effect')}")
             if event in ("display_off", "sleep", "lock"):
                 # Apply immediately: Windows may suspend/throttle the process right
                 # after these events, before the render loop gets another frame.
@@ -269,7 +301,9 @@ class LampFlowEngine:
             return
         for dev in self._active_devices_unlocked():
             if dev.is_open:
-                dev.set_all_color(col[0], col[1], col[2], 255)
+                ok = dev.set_autonomous_mode(False) and dev.set_all_color(col[0], col[1], col[2], 255)
+                log_debug(f"override {mode} sent to {dev.info.product}: "
+                          f"{'ok' if ok else f'failed (error {dev.last_error})'}")
 
     def _notify_status(self) -> None:
         if not self._on_status:
@@ -360,6 +394,9 @@ class LampFlowEngine:
 
             if need_rescan and (now - self._last_reconnect) > 3.0:
                 self._last_reconnect = now
+                for d in all_devices:
+                    if not d.is_open:
+                        log_debug(f"device lost: {d.info.product} (error {d.last_error}), reconnecting")
                 self.rescan_devices()
                 with self._lock:
                     devices = self._active_devices_unlocked()
@@ -377,37 +414,88 @@ class LampFlowEngine:
             # device firmware cannot silently take the LEDs back (e.g. after display off).
             stale = (now - self._last_uniform_time) >= UNIFORM_KEEPALIVE_S
 
-            if override_mode == "off":
+            # Windows Dynamic Lighting (or the firmware) can switch the device back to
+            # autonomous mode at any time, e.g. on display/power changes; frames sent then
+            # are ignored. Re-claim control in every mode, not only during power overrides.
+            if devices and (now - self._last_reclaim) >= RECLAIM_INTERVAL_S:
+                self._last_reclaim = now
+                for dev in devices:
+                    if dev.is_open and not dev.set_autonomous_mode(False):
+                        log_debug(f"re-claim failed: {dev.info.product} (error {dev.last_error})")
+                    recovered = getattr(dev, "recovered_sends", 0)
+                    if recovered:
+                        dev.recovered_sends = 0
+                        log_debug(f"{dev.info.product}: {recovered} send(s) recovered on retry "
+                                  f"(last error {dev.last_error})")
+                stale = True  # re-send static colors right after re-claiming
+
+            max_leds = max((d.info.lamp_count for d in devices), default=24)
+
+            # Crossfade on effect change or when lighting returns from an override;
+            # switching to an override (off / display-off color) stays instant.
+            fx_key = (override_mode, cfg.effect)
+            if fx_key != self._fx_key:
+                if override_mode is None and self._fx_key is not None and self._last_frame:
+                    self._fade_from = list(self._last_frame)
+                    self._fade_start = now
+                else:
+                    self._fade_from = None
+                self._fx_key = fx_key
+            fading = self._fade_from is not None and (now - self._fade_start) < FADE_S
+            if self._fade_from is not None and not fading:
+                self._fade_from = None
+                self._last_uniform_sent = None  # make sure the final frame is sent
+
+            if fading:
+                if self._renderer.is_per_led(cfg.effect):
+                    target = self._renderer.render_per_led(
+                        cfg.effect, max_leds, t, primary, secondary, brightness, cfg.speed
+                    )
+                else:
+                    target = [self._renderer.render_uniform(
+                        cfg.effect, t, primary, secondary, brightness, cfg.speed
+                    )] * max_leds
+                k = perceptual_scale((now - self._fade_start) / FADE_S)
+                src = self._fade_from
+                frame = [
+                    lerp_rgb(src[min(i, len(src) - 1)], target[i], k) for i in range(len(target))
+                ]
+                for dev in devices:
+                    dev.set_led_colors(frame[: dev.info.lamp_count], 255)
+                self._last_uniform_sent = None
+                self._last_frame = frame
+                preview_colors = frame[:24]
+                rem = frame_dt - (time.perf_counter() - now)
+                if rem > 0.002:
+                    self._idle_wait(rem)
+            elif override_mode == "off":
                 col = (0, 0, 0)
                 if dirty or stale or self._last_uniform_sent != col:
                     for dev in devices:
-                        if stale:
-                            # Reclaim the device in case Windows switched it back to autonomous mode.
-                            dev.set_autonomous_mode(False)
                         dev.set_all_color(0, 0, 0, 255)
                     self._last_uniform_sent = col
                     self._last_uniform_time = now
+                self._last_frame = [col] * max_leds
                 preview_colors = [col] * 24
                 self._idle_wait(0.12)
             elif override_mode == "color" and fixed_col is not None:
                 col = scale_rgb(fixed_col, cfg.brightness / 100.0)
                 if dirty or stale or self._last_uniform_sent != col:
                     for dev in devices:
-                        if stale:
-                            dev.set_autonomous_mode(False)
                         dev.set_all_color(col[0], col[1], col[2], 255)
                     self._last_uniform_sent = col
                     self._last_uniform_time = now
+                self._last_frame = [col] * max_leds
                 preview_colors = [col] * 24
                 self._idle_wait(0.12)
             elif self._renderer.is_per_led(cfg.effect):
                 self._last_uniform_sent = None
-                max_leds = max((d.info.lamp_count for d in devices), default=24)
                 colors = self._renderer.render_per_led(
                     cfg.effect, max_leds, t, primary, secondary, brightness, cfg.speed
                 )
                 for dev in devices:
                     dev.set_led_colors(colors[: dev.info.lamp_count], 255)
+                self._last_frame = colors
                 preview_colors = colors[:24]
                 elapsed = time.perf_counter() - now
                 rem = frame_dt - elapsed
@@ -423,6 +511,7 @@ class LampFlowEngine:
                         dev.set_all_color(col[0], col[1], col[2], 255)
                     self._last_uniform_sent = col
                     self._last_uniform_time = now
+                self._last_frame = [col] * max_leds
                 preview_colors = [col] * 24
                 if is_static:
                     self._idle_wait(0.10)
